@@ -1,0 +1,68 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "optiland-drjit"
+version = "0.1.0"
+authors = [{ name = "Kramer Harrison", email = "kdanielharrison@gmail.com" }]
+description = "Dr.Jit CPU/GPU backend plugin for Optiland non-sequential ray tracing"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT License" }
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+]
+dependencies = [
+    "optiland",
+    "drjit>=1.5,<1.6",
+]
+
+[project.optional-dependencies]
+mesh = ["mitsuba"]
+dev = ["pytest", "ruff"]
+
+[project.urls]
+Homepage = "https://github.com/optiland/optiland-drjit"
+Repository = "https://github.com/optiland/optiland-drjit"
+"Bug Tracker" = "https://github.com/optiland/optiland-drjit/issues"
+
+[project.entry-points."optiland.nsq_backends"]
+drjit = "optiland_drjit:DrJitBackend"
+
+[tool.hatch.build.targets.wheel]
+packages = ["optiland_drjit"]
+
+[tool.hatch.metadata.files]
+"optiland_drjit" = ["py.typed"]
+
+[tool.ruff]
+line-length = 88
+exclude = ["tests", "docs", "README.md"]
+
+[tool.ruff.lint]
+select = [
+    "E",    # pycodestyle
+    "F",    # Pyflakes
+    "UP",   # pyupgrade
+    "B",    # flake8-bugbear
+    "SIM",  # flake8-simplify
+    "I",    # isort
+    "PYI",  # pyright
+    "TC",   # type-checking
+    "D100", # undocumented-public-module
+    "D101", # undocumented-public-class
+    "D102", # undocumented-public-method
+    "D103", # undocumented-public-function
+    "D107", # undocumented-public-init
+]
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+
+[tool.pytest.ini_options]
+markers = [
+    "gpu: tests requiring an NVIDIA CUDA GPU",
+]
