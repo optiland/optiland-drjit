@@ -18,7 +18,6 @@ from optiland.nonsequential.backends.base import (
 )
 from optiland.nonsequential.backends.registry import ir_requires_grad
 from optiland.nonsequential.ir.lower import lower
-from optiland.nonsequential.ir.scene_ir import IR_SCHEMA_VERSION
 
 from optiland_drjit.kernel import trace_scene_ir
 
@@ -30,7 +29,9 @@ if TYPE_CHECKING:
 Variant = Literal["auto", "cuda", "llvm"]
 ConcreteVariant = Literal["cuda", "llvm"]
 
-_SUPPORTED_PRIMITIVES = frozenset({"plane", "conic", "sphere", "annulus", "frustum"})
+_SUPPORTED_PRIMITIVES = frozenset(
+    {"plane", "conic", "sphere", "annulus", "frustum", "bspline_sag"}
+)
 _SUPPORTED_COMPONENTS = frozenset({"refractive", "reflective", "absorbing"})
 _SUPPORTED_EMITTERS = frozenset({"collimated", "point", "extended"})
 _SUPPORTED_PROFILES = frozenset({"tophat", "gaussian"})
@@ -79,7 +80,7 @@ class DrJitBackend(TracerBackend):
     or coating gradients (D-13) before any ray is launched.
     """
 
-    supported_ir_versions: tuple[int, int] = (IR_SCHEMA_VERSION, IR_SCHEMA_VERSION)
+    supported_ir_versions: tuple[int, int] = (3, 4)
     priority: int = 10
 
     def __init__(self, variant: Variant = "auto", seed: int | None = None) -> None:
@@ -204,8 +205,8 @@ class DrJitBackend(TracerBackend):
                     Unsupported(
                         f"primitives[{i}]",
                         f"Primitive kind {prim.kind!r} is not yet supported "
-                        "by DrJitBackend (P2a supports plane, conic, sphere, "
-                        "annulus, frustum).",
+                        "by DrJitBackend (supports plane, conic, sphere, "
+                        "annulus, frustum, bspline_sag).",
                     )
                 )
             if prim.component_kind not in _SUPPORTED_COMPONENTS:
@@ -285,7 +286,7 @@ class DrJitBackend(TracerBackend):
         seed: int | None = None,
         record_paths: bool | int = False,
     ) -> SimulationResult:
-        """Trace ``scene`` via its lowered schema-v3 ``SceneIR`` on Dr.Jit.
+        """Trace ``scene`` via its lowered schema-v3/v4 ``SceneIR`` on Dr.Jit.
 
         Args:
             scene: Scene to lower and trace.

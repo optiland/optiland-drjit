@@ -615,7 +615,7 @@ def trace_scene_ir(
     """Trace a lowered ``SceneIR`` using the Dr.Jit megakernel.
 
     Args:
-        ir: Validated schema-v3 ``SceneIR`` (no live scene objects accessed).
+        ir: Validated schema-v3/v4 ``SceneIR`` (no live scene objects accessed).
         num_rays: Total rays to launch across all emitters.
         variant: Concrete Dr.Jit target (``"cuda"`` or ``"llvm"``).
         max_depth: Maximum surface/detector bounces per ray.
