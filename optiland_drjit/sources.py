@@ -1,270 +1,256 @@
-"""Emitter ray generation from ``EmitterIR`` for Dr.Jit.
+"""Ray generation for the emitters in a scene.
 
-Supports the P2a emitter kinds: ``collimated`` (tophat and truncated Gaussian),
-``point``, and ``extended`` (rectangular and circular, Lambertian and cone),
-with PCG32-keyed spectral sampling.
+``EMITTERS`` maps every supported ``EmitterIR.kind`` to its class. To add a
+kind, implement :class:`Emitter` and register it here.
 """
 
 from __future__ import annotations
 
 import math
+from abc import ABC, abstractmethod
 from typing import TYPE_CHECKING, Any
 
 import drjit as dr
 import numpy as np
 from optiland.nonsequential.rng import EventSlot
 
-from optiland_drjit.interactions import eval_spectral_table
-from optiland_drjit.primitives import (
-    extract_transform,
-    local_to_world_dir,
-    local_to_world_pt,
-)
-from optiland_drjit.rng import pcg32_uniform
+from optiland_drjit.device import kernel_scalar, to_float
+from optiland_drjit.transforms import RigidTransform
 
 if TYPE_CHECKING:
-    from optiland.nonsequential.ir.medium_ir import MediumIR
+    from collections.abc import Mapping
+    from types import ModuleType
+
     from optiland.nonsequential.ir.scene_ir import EmitterIR
 
-_MAX_GAUSSIAN_ATTEMPTS = 32
-_GAUSSIAN_RNG_BITS = 6  # covers offset 0..32 (< 2**6)
+    from optiland_drjit.rng import KeyedRng
+
+GAUSSIAN_ATTEMPTS = 32
+"""Rejection attempts of the truncated Gaussian profile, fixed by core."""
+
+COLLIMATED_PROFILES = frozenset({"tophat", "gaussian"})
 
 
-def sample_spectrum(
-    spectrum: dict[str, Any], seed: int, ray_id: Any, num_rays: int, mod: Any
-) -> tuple[Any, bool]:
-    """Sample per-ray wavelengths from an IR spectrum dictionary.
+class _SourceDraws:
+    """The uniform draws of one ray launch, all at bounce 0."""
+
+    def __init__(self, rng: KeyedRng, ray_id: Any, mod: ModuleType) -> None:
+        self._rng = rng
+        self._ray_id = ray_id
+        self._mod = mod
+
+    def __call__(self, slot: EventSlot, attempt: Any = 0) -> Any:
+        """Draw one uniform per ray from ``slot``."""
+        stream = self._rng.stream(self._ray_id, int(slot))
+        return self._rng.uniform(stream, self._mod.UInt32(attempt))
+
+
+class _Spectrum:
+    """Discrete wavelength sampling from an IR spectrum dict."""
+
+    def __init__(self, spectrum: Mapping[str, Any], mod: ModuleType) -> None:
+        self._mod = mod
+        lines = np.asarray(spectrum["wavelengths"], dtype=np.float64).reshape(-1)
+        self._count = lines.size
+        if self._count == 1:
+            self._line = kernel_scalar(lines[0], mod)
+            return
+        weights = np.asarray(spectrum["weights"], dtype=np.float64).reshape(-1)
+        cdf = np.cumsum(weights) / np.sum(weights)
+        self._lines = mod.Float(lines.astype(np.float32))
+        self._cdf = mod.Float(cdf.astype(np.float32))
+
+    def sample(self, draw: _SourceDraws) -> Any:
+        """Return wavelengths [um]; a single line is returned as a scalar."""
+        if self._count == 1:
+            return self._line
+        float_, u = self._mod.Float, draw(EventSlot.SOURCE_WAVELENGTH)
+        index = dr.binary_search(
+            0,
+            self._count - 1,
+            lambda i: dr.gather(float_, self._cdf, self._mod.UInt32(i)) < u,
+        )
+        return dr.gather(float_, self._lines, self._mod.UInt32(index))
+
+
+class Emitter(ABC):
+    """A ray source: a transform, a spectrum and a local emission profile.
 
     Args:
-        spectrum: Dict with ``"wavelengths"`` and ``"weights"`` arrays [um].
-        seed: Trace-level PCG32 RNG seed.
-        ray_id: Per-ray integer identifiers (``mod.UInt32``).
-        num_rays: Number of rays in the launch.
-        mod: Active Dr.Jit backend module.
-
-    Returns:
-        ``(wavelength, is_monochromatic)`` where ``wavelength`` is a
-        ``mod.Float`` array of length ``num_rays`` (or scalar when
-        monochromatic).
+        emitter: IR node; ``to_world`` may be an attached ``mod.Float``.
+        mod: Active Dr.Jit module.
     """
-    Float = mod.Float
-    UInt32 = mod.UInt32
-    wls = np.asarray(spectrum["wavelengths"], dtype=np.float64).reshape(-1)
-    weights = np.asarray(spectrum["weights"], dtype=np.float64).reshape(-1)
-    if wls.size == 1:
-        return dr.full(Float, float(wls[0]), num_rays), True
 
-    cdf = np.cumsum(weights)
-    cdf /= cdf[-1]
-    u = pcg32_uniform(
-        seed, ray_id, UInt32(0), int(EventSlot.SOURCE_WAVELENGTH), mod, max_bits=0
-    )
+    def __init__(self, emitter: EmitterIR, mod: ModuleType) -> None:
+        """Upload the transform and spectrum; subclasses add their profile."""
+        self._mod = mod
+        self._transform = RigidTransform(emitter.to_world, mod)
+        self._spectrum = _Spectrum(emitter.params["spectrum"], mod)
+        self.medium_id = emitter.medium_id
 
-    # Binary search CDF via unrolled Dr.Jit ops (matches np.searchsorted left).
-    n = int(wls.size)
-    cdf_dr = Float(cdf.astype(np.float32))
-    wl_dr = Float(wls.astype(np.float32))
-    lo = dr.zeros(UInt32, num_rays)
-    hi = dr.full(UInt32, n - 1, num_rays)
-    iters = max(1, (n - 1).bit_length())
-    for _ in range(iters):
-        mid = (lo + hi) >> 1
-        c_mid = dr.gather(Float, cdf_dr, mid)
-        go_right = c_mid < u
-        lo = dr.select(go_right, mid + 1, lo)
-        hi = dr.select(go_right, hi, mid)
-    return dr.gather(Float, wl_dr, dr.minimum(lo, UInt32(n - 1))), False
-
-
-def _sample_gaussian_disk(
-    seed: int,
-    ray_id: Any,
-    num_rays: int,
-    aperture_radius: float,
-    gaussian_sigma: float,
-    mod: Any,
-) -> tuple[Any, Any]:
-    """Sample a truncated Gaussian disk using bounded Box-Muller rejection."""
-    Float = mod.Float
-    UInt32 = mod.UInt32
-    bounce0 = UInt32(0)
-    max_r2 = float(aperture_radius) * float(aperture_radius)
-    sigma = float(gaussian_sigma)
-
-    lx = dr.zeros(Float, num_rays)
-    ly = dr.zeros(Float, num_rays)
-    pending = dr.full(mod.Bool, True, num_rays)
-
-    for attempt in range(_MAX_GAUSSIAN_ATTEMPTS):
-        u1 = pcg32_uniform(
-            seed,
-            ray_id,
-            bounce0,
-            int(EventSlot.SOURCE_U1),
-            mod,
-            offset=attempt,
-            max_bits=_GAUSSIAN_RNG_BITS,
+    @staticmethod
+    def extent(params: Mapping[str, Any]) -> float:
+        """Return a bound on the local emission coordinates [mm]."""
+        return max(
+            to_float(params.get("aperture_radius") or 0.0),
+            0.5 * to_float(params.get("width") or 0.0),
+            0.5 * to_float(params.get("height") or 0.0),
         )
-        u2 = pcg32_uniform(
-            seed,
-            ray_id,
-            bounce0,
-            int(EventSlot.SOURCE_U2),
-            mod,
-            offset=attempt,
-            max_bits=_GAUSSIAN_RNG_BITS,
+
+    @abstractmethod
+    def _sample_local(self, draw: _SourceDraws) -> tuple[Any, Any]:
+        """Return local origins and unit directions as ``mod.Array3f``."""
+
+    def sample(self, rng: KeyedRng, ray_id: Any) -> tuple[Any, Any, Any]:
+        """Launch one ray per identifier.
+
+        Args:
+            rng: Random numbers of this trace.
+            ray_id: Ray identifiers (``mod.UInt32``).
+
+        Returns:
+            ``(origin, direction, wavelength)`` in world coordinates.
+        """
+        draw = _SourceDraws(rng, ray_id, self._mod)
+        with dr.suspend_grad():
+            origin, direction = self._sample_local(draw)
+            wavelength = self._spectrum.sample(draw)
+        return (
+            self._transform.point_to_world(origin),
+            self._transform.direction_to_world(direction),
+            wavelength,
         )
-        r_bm = dr.sqrt(-2.0 * dr.log(dr.maximum(u1, 1e-30)))
-        theta_bm = (2.0 * math.pi) * u2
-        x = sigma * r_bm * dr.cos(theta_bm)
-        y = sigma * r_bm * dr.sin(theta_bm)
-        accept = pending & ((x * x + y * y) <= max_r2)
-        lx = dr.select(accept, x, lx)
-        ly = dr.select(accept, y, ly)
-        pending = pending & ~accept
-
-    # Deterministic boundary-clamp fallback if all attempts rejected.
-    theta_fb = (2.0 * math.pi) * pcg32_uniform(
-        seed,
-        ray_id,
-        bounce0,
-        int(EventSlot.SOURCE_U2),
-        mod,
-        offset=_MAX_GAUSSIAN_ATTEMPTS,
-        max_bits=_GAUSSIAN_RNG_BITS,
-    )
-    lx = dr.select(pending, float(aperture_radius) * dr.cos(theta_fb), lx)
-    ly = dr.select(pending, float(aperture_radius) * dr.sin(theta_fb), ly)
-    return lx, ly
 
 
-def generate_emitter_rays(
-    emitter: EmitterIR,
-    seed: int,
-    ray_id: Any,
-    num_rays: int,
-    media: tuple[MediumIR, ...],
-    mod: Any,
-) -> tuple[Any, Any, Any, Any, Any, Any, Any, Any]:
-    """Generate world-space ray state for one ``EmitterIR`` launch.
+def _on_disk(radius: Any, u1: Any, u2: Any, mod: ModuleType) -> Any:
+    """Map two uniforms to a uniform point on a disk at ``z = 0``."""
+    sin, cos = dr.sincos(dr.two_pi * u2)
+    r = radius * dr.sqrt(u1)
+    return mod.Array3f(r * cos, r * sin, 0.0)
 
-    Args:
-        emitter: Emitter IR descriptor.
-        seed: Trace-level PCG32 RNG seed.
-        ray_id: Per-ray integer identifiers (``mod.UInt32``).
-        num_rays: Number of rays to generate in this launch.
-        media: Scene media table tuple (for embedded ``k_init`` lookup).
-        mod: Active Dr.Jit backend module.
 
-    Returns:
-        Tuple ``(ox, oy, oz, dx, dy, dz, wl, k_init)`` of ``mod.Float`` arrays.
+class _Cone:
+    """Directions within a half angle of local +z, uniform in solid angle."""
 
-    Raises:
-        ValueError: If ``emitter.kind`` or collimated profile is unsupported.
-    """
-    Float = mod.Float
-    UInt32 = mod.UInt32
-    bounce0 = UInt32(0)
-    params = emitter.params
-    kind = emitter.kind
-    tf = extract_transform(emitter.to_world)
+    def __init__(self, params: Mapping[str, Any], mod: ModuleType) -> None:
+        self._mod = mod
+        self.half_angle_deg = to_float(params.get("half_angle_deg", 90.0))
+        cos_max = math.cos(math.radians(self.half_angle_deg))
+        self._span = kernel_scalar(1.0 - cos_max, mod)
 
-    if kind == "collimated":
-        ap = float(params["aperture_radius"])
-        profile = params.get("profile", "tophat")
-        if profile == "gaussian":
-            sigma = float(params.get("gaussian_sigma") or (0.5 * ap))
-            lx, ly = _sample_gaussian_disk(seed, ray_id, num_rays, ap, sigma, mod)
-        elif profile == "tophat":
-            u1 = pcg32_uniform(
-                seed, ray_id, bounce0, int(EventSlot.SOURCE_U1), mod, max_bits=0
-            )
-            u2 = pcg32_uniform(
-                seed, ray_id, bounce0, int(EventSlot.SOURCE_U2), mod, max_bits=0
-            )
-            r = ap * dr.sqrt(u1)
-            phi = (2.0 * math.pi) * u2
-            lx = r * dr.cos(phi)
-            ly = r * dr.sin(phi)
-        else:
+    def cosine(self, u: Any) -> Any:
+        """Sample the direction cosine to the axis."""
+        return 1.0 - u * self._span
+
+    def direction(self, cosine: Any, u: Any) -> Any:
+        """Build the unit direction from its axial cosine and an azimuth draw."""
+        sin, cos = dr.sincos(dr.two_pi * u)
+        sine = dr.sqrt(dr.maximum(1.0 - cosine * cosine, 0.0))
+        return self._mod.Array3f(sine * cos, sine * sin, cosine)
+
+
+class CollimatedEmitter(Emitter):
+    """Parallel rays along local +z from a disk, top-hat or Gaussian."""
+
+    def __init__(self, emitter: EmitterIR, mod: ModuleType) -> None:
+        """Upload the aperture and profile.
+
+        Raises:
+            ValueError: If the profile is unknown.
+        """
+        super().__init__(emitter, mod)
+        profile = emitter.params.get("profile", "tophat")
+        if profile not in COLLIMATED_PROFILES:
             raise ValueError(f"Unsupported collimated profile {profile!r}.")
-        lz = dr.zeros(Float, num_rays)
-        ox, oy, oz = local_to_world_pt(lx, ly, lz, tf)
-        _, r_mat = tf
-        dx = dr.full(Float, r_mat[0][2], num_rays)
-        dy = dr.full(Float, r_mat[1][2], num_rays)
-        dz = dr.full(Float, r_mat[2][2], num_rays)
+        radius = to_float(emitter.params["aperture_radius"])
+        self._radius = kernel_scalar(radius, mod)
+        self._sigma = None
+        if profile == "gaussian":
+            sigma = emitter.params.get("gaussian_sigma") or 0.5 * radius
+            self._sigma = kernel_scalar(sigma, mod)
 
-    elif kind == "point":
-        half_deg = float(params.get("half_angle_deg", 90.0))
-        cos_max = math.cos(math.radians(half_deg))
-        u1 = pcg32_uniform(
-            seed, ray_id, bounce0, int(EventSlot.SOURCE_U1), mod, max_bits=0
-        )
-        u2 = pcg32_uniform(
-            seed, ray_id, bounce0, int(EventSlot.SOURCE_U2), mod, max_bits=0
-        )
-        cos_theta = 1.0 - u1 * (1.0 - cos_max)
-        sin_theta = dr.sqrt(dr.maximum(1.0 - cos_theta * cos_theta, 0.0))
-        phi = (2.0 * math.pi) * u2
-        ldx = sin_theta * dr.cos(phi)
-        ldy = sin_theta * dr.sin(phi)
-        ldz = cos_theta
-        dx, dy, dz = local_to_world_dir(ldx, ldy, ldz, tf)
-        t_pos, _ = tf
-        ox = dr.full(Float, t_pos[0], num_rays)
-        oy = dr.full(Float, t_pos[1], num_rays)
-        oz = dr.full(Float, t_pos[2], num_rays)
-
-    elif kind == "extended":
-        u1 = pcg32_uniform(
-            seed, ray_id, bounce0, int(EventSlot.SOURCE_U1), mod, max_bits=0
-        )
-        u2 = pcg32_uniform(
-            seed, ray_id, bounce0, int(EventSlot.SOURCE_U2), mod, max_bits=0
-        )
-        ap_opt = params.get("aperture_radius")
-        if ap_opt is not None:
-            r = float(ap_opt) * dr.sqrt(u1)
-            phi_pos = (2.0 * math.pi) * u2
-            lx = r * dr.cos(phi_pos)
-            ly = r * dr.sin(phi_pos)
+    def _sample_local(self, draw: _SourceDraws) -> tuple[Any, Any]:
+        mod = self._mod
+        if self._sigma is None:
+            u1, u2 = draw(EventSlot.SOURCE_U1), draw(EventSlot.SOURCE_U2)
+            origin = _on_disk(self._radius, u1, u2, mod)
         else:
-            w = float(params.get("width", 1.0))
-            h = float(params.get("height", 1.0))
-            lx = (u1 - 0.5) * w
-            ly = (u2 - 0.5) * h
-        lz = dr.zeros(Float, num_rays)
-        ox, oy, oz = local_to_world_pt(lx, ly, lz, tf)
+            origin = self._sample_gaussian(draw)
+        return origin, mod.Array3f(0.0, 0.0, 1.0)
 
-        half_deg = float(params.get("half_angle_deg", 90.0))
-        u1d = pcg32_uniform(
-            seed, ray_id, bounce0, int(EventSlot.SOURCE_U3), mod, max_bits=0
+    def _sample_gaussian(self, draw: _SourceDraws) -> Any:
+        """Rejection-sample a Gaussian truncated at the aperture.
+
+        A ray that is rejected on every attempt lands on the rim, as in core.
+        """
+        mod = self._mod
+        width = dr.width(draw(EventSlot.SOURCE_U1))
+
+        def body(attempt: Any, done: Any, x: Any, y: Any) -> tuple[Any, ...]:
+            u1 = draw(EventSlot.SOURCE_U1, attempt)
+            sin, cos = dr.sincos(dr.two_pi * draw(EventSlot.SOURCE_U2, attempt))
+            exhausted = attempt == GAUSSIAN_ATTEMPTS
+            r = self._sigma * dr.sqrt(-2.0 * dr.log(dr.maximum(u1, 1e-30)))
+            r = dr.select(exhausted, self._radius, r)
+            accepted = exhausted | (r <= self._radius)
+            return attempt + 1, mod.UInt32(accepted), r * cos, r * sin
+
+        _, _, x, y = dr.while_loop(
+            state=(
+                dr.zeros(mod.UInt32, width),
+                dr.zeros(mod.UInt32, width),
+                dr.zeros(mod.Float, width),
+                dr.zeros(mod.Float, width),
+            ),
+            cond=lambda attempt, done, x, y: done == 0,
+            body=body,
+            label="gaussian_rejection",
         )
-        u2d = pcg32_uniform(
-            seed, ray_id, bounce0, int(EventSlot.SOURCE_U4), mod, max_bits=0
-        )
-        if half_deg >= 90.0:
-            cos_theta = dr.sqrt(u1d)
+        return mod.Array3f(x, y, 0.0)
+
+
+class PointEmitter(Emitter):
+    """Rays from one point into a cone, uniform in solid angle."""
+
+    def __init__(self, emitter: EmitterIR, mod: ModuleType) -> None:
+        """Upload the emission cone."""
+        super().__init__(emitter, mod)
+        self._cone = _Cone(emitter.params, mod)
+
+    def _sample_local(self, draw: _SourceDraws) -> tuple[Any, Any]:
+        cosine = self._cone.cosine(draw(EventSlot.SOURCE_U1))
+        direction = self._cone.direction(cosine, draw(EventSlot.SOURCE_U2))
+        return self._mod.Array3f(0.0, 0.0, 0.0), direction
+
+
+class ExtendedEmitter(Emitter):
+    """A flat disk or rectangle, Lambertian or emitting into a cone."""
+
+    def __init__(self, emitter: EmitterIR, mod: ModuleType) -> None:
+        """Upload the emitting area and the cone."""
+        super().__init__(emitter, mod)
+        params = emitter.params
+        radius = params.get("aperture_radius")
+        self._radius = None if radius is None else kernel_scalar(radius, mod)
+        self._width = kernel_scalar(params.get("width") or 1.0, mod)
+        self._height = kernel_scalar(params.get("height") or 1.0, mod)
+        self._cone = _Cone(params, mod)
+
+    def _sample_local(self, draw: _SourceDraws) -> tuple[Any, Any]:
+        u1, u2 = draw(EventSlot.SOURCE_U1), draw(EventSlot.SOURCE_U2)
+        if self._radius is not None:
+            origin = _on_disk(self._radius, u1, u2, self._mod)
         else:
-            cos_max = math.cos(math.radians(half_deg))
-            cos_theta = 1.0 - u1d * (1.0 - cos_max)
-        sin_theta = dr.sqrt(dr.maximum(1.0 - cos_theta * cos_theta, 0.0))
-        phi_dir = (2.0 * math.pi) * u2d
-        ldx = sin_theta * dr.cos(phi_dir)
-        ldy = sin_theta * dr.sin(phi_dir)
-        ldz = cos_theta
-        dx, dy, dz = local_to_world_dir(ldx, ldy, ldz, tf)
-    else:
-        raise ValueError(f"Unsupported emitter kind {kind!r} in P2a Dr.Jit kernel.")
+            x, y = (u1 - 0.5) * self._width, (u2 - 0.5) * self._height
+            origin = self._mod.Array3f(x, y, 0.0)
+        u3 = draw(EventSlot.SOURCE_U3)
+        lambertian = self._cone.half_angle_deg >= 90.0
+        cosine = dr.sqrt(u3) if lambertian else self._cone.cosine(u3)
+        return origin, self._cone.direction(cosine, draw(EventSlot.SOURCE_U4))
 
-    wl, _ = sample_spectrum(params["spectrum"], seed, ray_id, num_rays, mod)
 
-    if emitter.medium_id is not None and media[emitter.medium_id].k_table is not None:
-        k_init = eval_spectral_table(media[emitter.medium_id].k_table, wl, mod)
-        if dr.width(k_init) == 1 and num_rays > 1:
-            k_init = dr.full(Float, float(np.asarray(k_init)[0]), num_rays)
-    else:
-        k_init = dr.zeros(Float, num_rays)
-
-    return ox, oy, oz, dx, dy, dz, wl, k_init
+EMITTERS: dict[str, type[Emitter]] = {
+    "collimated": CollimatedEmitter,
+    "point": PointEmitter,
+    "extended": ExtendedEmitter,
+}

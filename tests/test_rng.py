@@ -8,7 +8,7 @@ import pytest
 from optiland.nonsequential.rng import EventSlot
 from optiland.nonsequential.rng import pcg32_uint32 as np_pcg32_uint32
 
-from optiland_drjit.rng import pcg32_uint32 as dr_pcg32_uint32
+from optiland_drjit.rng import KeyedRng
 
 
 def _check_pcg32(variant: str) -> None:
@@ -17,35 +17,29 @@ def _check_pcg32(variant: str) -> None:
     ray_id_np = np.arange(n, dtype=np.int64)
     ray_id_dr = mod.UInt32(ray_id_np)
 
-    for seed in (0, 42, 123456789):
-        for bounce_val in (0, 1, 5, 15, 16):
-            bounce_np = np.full(n, bounce_val, dtype=np.int64)
-            bounce_dr = mod.UInt32(bounce_np)
-            max_bits = 0 if bounce_val == 0 else 5
-            for slot in (
-                EventSlot.SOURCE_U1,
-                EventSlot.SOURCE_U2,
-                EventSlot.SOURCE_U3,
-                EventSlot.SOURCE_U4,
-                EventSlot.SOURCE_WAVELENGTH,
-                EventSlot.FRESNEL_BRANCH,
-                EventSlot.RR,
-            ):
-                ref = np_pcg32_uint32(seed, ray_id_np, bounce_np, int(slot))
-                got = np.asarray(
-                    dr_pcg32_uint32(
-                        seed,
-                        ray_id_dr,
-                        bounce_dr,
-                        int(slot),
-                        mod,
-                        max_bits=max_bits,
-                    )
-                )
+    steps = (0, 1, 5, 15, 16, 47)
+    for seed in (0, 42, 123456789, 2**64 - 1):
+        rng = KeyedRng(seed, max(steps) + 1, mod)
+        for slot in EventSlot:
+            stream = rng.stream(ray_id_dr, slot)
+            for step in steps:
+                ref = np_pcg32_uint32(seed, ray_id_np, np.full(n, step), int(slot))
+                got = np.asarray(rng.bits(stream, mod.UInt32(step)))
                 assert np.array_equal(got, ref), (
-                    f"Mismatch at variant={variant} seed={seed} "
-                    f"bounce={bounce_val} slot={slot}"
+                    f"Mismatch at variant={variant} seed={seed} step={step} slot={slot}"
                 )
+
+
+def test_uniform_stays_below_one() -> None:
+    """Integers that round up to 2**32 in float32 still map below 1."""
+    if not dr.has_backend(dr.JitBackend.LLVM):
+        pytest.skip("LLVM backend unavailable (set DRJIT_LIBLLVM_PATH)")
+    mod = dr.llvm
+    rng = KeyedRng(0, 1, mod)
+    rng.bits = lambda stream, step: mod.UInt32([0, 2**32 - 1])  # type: ignore[method-assign]
+    low, high = np.asarray(rng.uniform(None, None))
+    assert low == 0.0
+    assert high < 1.0
 
 
 def test_pcg32_bit_exact_llvm() -> None:

@@ -16,13 +16,16 @@ classifiers = [
     "Operating System :: OS Independent",
 ]
 dependencies = [
-    "optiland",
+    # The backend registry is newer than the 0.7.0 release; raise this floor to
+    # the first release that contains it.
+    "optiland>=0.7.0",
     "drjit>=1.5,<1.6",
+    "numpy",
 ]
 
 [project.optional-dependencies]
-mesh = ["mitsuba"]
-dev = ["pytest", "ruff"]
+gradients = ["torch>=2.3"]
+dev = ["pytest", "ruff", "optiland-drjit[gradients]"]
 
 [project.urls]
 Homepage = "https://github.com/optiland/optiland-drjit"
@@ -34,9 +37,6 @@ drjit = "optiland_drjit:DrJitBackend"
 
 [tool.hatch.build.targets.wheel]
 packages = ["optiland_drjit"]
-
-[tool.hatch.metadata.files]
-"optiland_drjit" = ["py.typed"]
 
 [tool.ruff]
 line-length = 88

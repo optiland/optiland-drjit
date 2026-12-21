@@ -1,438 +1,283 @@
-"""Surface interactions and lookup-table evaluation for Dr.Jit.
+"""What happens to a ray at a surface: absorption, reflection, refraction.
 
-Consumes only ``SceneIR`` data (tables, medium ids, sampling policy) — never
-live ``NSQMaterial``, coating, or component objects.
+Reads only values lowered into the IR (tables, medium ids, sampling policy).
 """
 
 from __future__ import annotations
 
 import math
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 import drjit as dr
-import numpy as np
-from optiland.nonsequential.ir.tables import AngularSpectralTable, SpectralTable
-from optiland.nonsequential.rng import EventSlot
 
-from optiland_drjit.rng import pcg32_uniform
+from optiland_drjit.device import kernel_scalar
+from optiland_drjit.primitives import PRIMITIVES
+from optiland_drjit.tables import CoatingLookup, MirrorLookup
+from optiland_drjit.transforms import RigidTransform
 
 if TYPE_CHECKING:
-    from optiland.nonsequential.ir.medium_ir import MediumIR
+    from collections.abc import Sequence
+    from types import ModuleType
+
     from optiland.nonsequential.ir.scene_ir import PrimitiveIR, SamplingPolicy
 
-_AUTO_CLAMP_LO = 0.25
-_AUTO_CLAMP_HI = 0.75
+    from optiland_drjit.kernel import RayState
+
+COMPONENT_KINDS = frozenset({"absorbing", "reflective", "refractive"})
+
+_AUTO_REFLECT_RANGE = (0.25, 0.75)
+_MIN_PROBABILITY = 1e-12
 
 
-def _is_uniform_grid(grid: np.ndarray) -> bool:
-    """Return True if a 1D strictly increasing array is uniform within 1e-6."""
-    if grid.size <= 2:
-        return True
-    diffs = np.diff(grid)
-    return bool(np.allclose(diffs, diffs[0], rtol=1e-6, atol=1e-12))
+@dataclass
+class MediaSamples:
+    """Optical constants of every medium at the wavelength of each ray.
+
+    A ray keeps its wavelength, so these are looked up once per launch.
+
+    Attributes:
+        n: Refractive index per medium id.
+        k: Extinction coefficient per medium id; None in a lossless scene.
+    """
+
+    n: Sequence[Any]
+    k: Sequence[Any] | None
 
 
-def _interp_1d_index_frac(
-    grid: np.ndarray, x: Any, mod: Any
-) -> tuple[Any, Any, Any, int]:
-    """Compute ``(i0, i1, frac, n)`` for clamped linear interpolation."""
-    Float = mod.Float
-    UInt32 = mod.UInt32
-    n = int(grid.size)
-    if n == 1:
-        z = UInt32(0)
-        return z, z, Float(0.0), 1
-
-    g0 = float(grid[0])
-    g1 = float(grid[-1])
-    xc = dr.clip(x, g0, g1)
-
-    if _is_uniform_grid(grid):
-        inv_step = float(n - 1) / (g1 - g0)
-        pos = (xc - g0) * inv_step
-        i0 = dr.clip(UInt32(dr.floor(pos)), 0, n - 2)
-        i1 = i0 + 1
-        frac = dr.clip(pos - Float(i0), 0.0, 1.0)
-        return i0, i1, frac, n
-
-    # Binary search fallback for non-uniform wavelength grids.
-    grid_dr = Float(grid.astype(np.float32))
-    lo = UInt32(0)
-    hi = UInt32(n - 1)
-    iters = max(1, (n - 1).bit_length())
-    for _ in range(iters):
-        mid = (lo + hi) >> 1
-        g_mid = dr.gather(Float, grid_dr, mid)
-        go_right = g_mid <= xc
-        lo = dr.select(go_right, mid, lo)
-        hi = dr.select(go_right, hi, mid)
-    i0 = dr.minimum(lo, UInt32(n - 2))
-    i1 = i0 + 1
-    x0 = dr.gather(Float, grid_dr, i0)
-    x1 = dr.gather(Float, grid_dr, i1)
-    frac = dr.clip((xc - x0) / dr.maximum(x1 - x0, 1e-30), 0.0, 1.0)
-    return i0, i1, frac, n
-
-
-def eval_spectral_table(table: SpectralTable, wl: Any, mod: Any) -> Any:
-    """Linearly interpolate a 1D ``SpectralTable`` with clamping.
+class Surface:
+    """One IR primitive on the device: shape, placement and optical role.
 
     Args:
-        table: Lowered spectral table (``n``, ``k``, or ``R``).
-        wl: Wavelength(s) in um (``mod.Float``).
-        mod: Active Dr.Jit backend module.
-
-    Returns:
-        Interpolated ``mod.Float`` value(s).
+        prim: IR node, in which differentiable values may be attached arrays.
+        mod: Active Dr.Jit module.
     """
-    Float = mod.Float
-    if table.wavelengths_um.size == 1:
-        return Float(float(table.values[0]))
-    i0, i1, frac, _ = _interp_1d_index_frac(table.wavelengths_um, wl, mod)
-    vals_dr = Float(table.values.astype(np.float32))
-    v0 = dr.gather(Float, vals_dr, i0)
-    v1 = dr.gather(Float, vals_dr, i1)
-    return v0 * (1.0 - frac) + v1 * frac
+
+    def __init__(self, prim: PrimitiveIR, mod: ModuleType) -> None:
+        """Upload the geometry, coatings and reflectance."""
+        self._shape = PRIMITIVES[prim.kind](prim.params, mod)
+        self._transform = RigidTransform(prim.to_world, mod)
+        self.kind = prim.component_kind
+        self.front_medium = prim.front_medium_id
+        self.back_medium = prim.back_medium_id
+        self.coatings = [
+            None if table is None else CoatingLookup(table, mod)
+            for table in (prim.coating_front, prim.coating_back)
+        ]
+        self.mirror = MirrorLookup(prim.mirror_reflectance, mod)
+
+    @property
+    def lossy(self) -> bool:
+        """Whether a coating or mirror here can absorb flux."""
+        if self.kind == "reflective":
+            return not self.mirror.lossless
+        return self.kind == "refractive" and any(self.coatings)
+
+    def intersect(self, o: Any, d: Any, t_min: Any) -> tuple[Any, Any]:
+        """Intersect world-space rays.
+
+        Returns:
+            ``(t, normal)``: distance (infinity for a miss) and the world unit
+            normal, which points from the front into the back medium.
+        """
+        hit = self._shape.intersect(
+            self._transform.point_to_local(o),
+            self._transform.direction_to_local(d),
+            t_min,
+        )
+        return hit.t, self._transform.direction_to_world(hit.normal)
 
 
-def eval_angular_spectral_table(
-    table: AngularSpectralTable, wl: Any, cos_aoi: Any, mod: Any
-) -> tuple[Any, Any]:
-    """Bilinearly interpolate a 2D ``AngularSpectralTable`` for ``(R, T)``.
+def attenuate(flux: Any, k: Any, wavelength: Any, distance: Any) -> Any:
+    """Apply Beer-Lambert absorption along a path.
 
     Args:
-        table: Lowered angular-spectral table (uniform in ``cos(AOI)``).
-        wl: Wavelength(s) in um (``mod.Float``).
-        cos_aoi: Cosine of incidence angle in ``[0, 1]`` (``mod.Float``).
-        mod: Active Dr.Jit backend module.
+        flux: Ray flux.
+        k: Extinction coefficient of the medium.
+        wavelength: Vacuum wavelength [um].
+        distance: Path length [mm].
 
     Returns:
-        Tuple ``(R, T)`` of ``mod.Float`` values.
+        ``flux * exp(-4 pi k distance / wavelength)``.
     """
-    Float = mod.Float
-    UInt32 = mod.UInt32
-    iw0, iw1, fw, _ = _interp_1d_index_frac(table.wavelengths_um, wl, mod)
-
-    n_cos = int(table.cos_aoi.size)
-    c_clamped = dr.clip(cos_aoi, 0.0, 1.0)
-    c_pos = c_clamped * float(n_cos - 1)
-    ic0 = dr.clip(UInt32(dr.floor(c_pos)), 0, n_cos - 2)
-    ic1 = ic0 + 1
-    fc = dr.clip(c_pos - Float(ic0), 0.0, 1.0)
-
-    idx00 = iw0 * UInt32(n_cos) + ic0
-    idx01 = iw0 * UInt32(n_cos) + ic1
-    idx10 = iw1 * UInt32(n_cos) + ic0
-    idx11 = iw1 * UInt32(n_cos) + ic1
-
-    r_flat = Float(table.R.astype(np.float32).ravel())
-    t_flat = Float(table.T.astype(np.float32).ravel())
-
-    def _bilerp(buf: Any) -> Any:
-        v00 = dr.gather(Float, buf, idx00)
-        v01 = dr.gather(Float, buf, idx01)
-        v10 = dr.gather(Float, buf, idx10)
-        v11 = dr.gather(Float, buf, idx11)
-        lo = v00 * (1.0 - fc) + v01 * fc
-        hi = v10 * (1.0 - fc) + v11 * fc
-        return lo * (1.0 - fw) + hi * fw
-
-    return _bilerp(r_flat), _bilerp(t_flat)
+    um_per_mm = 1e3
+    return flux * dr.exp(-4.0 * math.pi * um_per_mm * k * distance / wavelength)
 
 
-def eval_mirror_reflectance(
-    mirror_reflectance: float | SpectralTable | AngularSpectralTable | None,
-    wl: Any,
-    cos_aoi: Any,
-    mod: Any,
-) -> Any:
-    """Evaluate a reflective primitive's IR ``mirror_reflectance``.
+class SurfaceInteraction:
+    """Applies the physics of whichever surface each ray has reached.
 
     Args:
-        mirror_reflectance: Scalar, ``SpectralTable``, ``AngularSpectralTable``,
-            or ``None`` (treated as ``1.0``).
-        wl: Wavelength(s) in um (``mod.Float``).
-        cos_aoi: Cosine of incidence angle in ``[0, 1]`` (``mod.Float``).
-        mod: Active Dr.Jit backend module.
-
-    Returns:
-        Reflectance ``mod.Float`` value(s).
+        surfaces: Every surface of the scene; a hit is identified by its index.
+        sampling: Branch-sampling policy of the scene.
+        mod: Active Dr.Jit module.
     """
-    Float = mod.Float
-    if mirror_reflectance is None:
-        return Float(1.0)
-    if isinstance(mirror_reflectance, AngularSpectralTable):
-        r_val, _ = eval_angular_spectral_table(mirror_reflectance, wl, cos_aoi, mod)
-        return r_val
-    if isinstance(mirror_reflectance, SpectralTable):
-        return eval_spectral_table(mirror_reflectance, wl, mod)
-    return Float(float(mirror_reflectance))
 
+    def __init__(
+        self, surfaces: Sequence[Surface], sampling: SamplingPolicy, mod: ModuleType
+    ) -> None:
+        """Group the surfaces by role, so unused physics costs nothing."""
+        self._mod = mod
+        self._policy = sampling.reflect_prob
+        self._fixed_probability = (
+            None if isinstance(self._policy, str) else kernel_scalar(self._policy, mod)
+        )
 
-def resolve_reflect_prob(sampling: SamplingPolicy, r_det: Any, mod: Any) -> Any:
-    """Resolve the importance-sampled reflect-branch probability.
+        def of_kind(kind: str) -> list[tuple[int, Surface]]:
+            return [(i, s) for i, s in enumerate(surfaces) if s.kind == kind]
 
-    Mirrors ``optiland.nonsequential.sampling.resolve_reflect_prob``.
+        self._absorbing = of_kind("absorbing")
+        self._mirrors = of_kind("reflective")
+        self._refractive = of_kind("refractive")
+        self.is_random = bool(self._refractive)
 
-    Args:
-        sampling: Scene ``SamplingPolicy`` from ``SceneIR``.
-        r_det: Detached reflectance ``mod.Float`` value(s).
-        mod: Active Dr.Jit backend module.
+    def _any_of(self, group: list[tuple[int, Surface]], index: Any) -> Any:
+        """Mask of rays whose surface is in ``group``."""
+        mask = self._mod.Bool(False)
+        for i, _ in group:
+            mask |= index == i
+        return mask
 
-    Returns:
-        Branch probability ``mod.Float`` value(s).
-    """
-    mode = sampling.reflect_prob
-    if mode == "fresnel":
-        return r_det
-    if mode == "auto":
-        return dr.clip(r_det, _AUTO_CLAMP_LO, _AUTO_CLAMP_HI)
-    return mod.Float(float(mode))
+    def absorbed(self, index: Any) -> Any:
+        """Mask of rays that end on an absorbing surface."""
+        return self._any_of(self._absorbing, index)
 
+    def scatter(
+        self,
+        state: RayState,
+        index: Any,
+        normal: Any,
+        wavelength: Any,
+        media: MediaSamples,
+        u: Any,
+    ) -> None:
+        """Reflect or refract rays in place.
 
-def apply_bulk_absorption(
-    flux: Any,
-    k_cur: Any,
-    wl: Any,
-    hit_t: Any,
-    hit_first: Any,
-    ray_bulk_flux: Any,
-    mod: Any,
-) -> tuple[Any, Any]:
-    """Apply Beer-Lambert bulk absorption over a ray segment before interaction.
+        Args:
+            state: Ray state; direction, flux, medium and coating loss change.
+            index: Surface reached by each ray, or -1 for none.
+            normal: World geometric normal at the hit.
+            wavelength: Wavelength of each ray [um].
+            media: Optical constants of the scene's media.
+            u: Uniform draw that selects the reflected or refracted branch.
+        """
+        direction = state.d
+        cos_signed = dr.dot(direction, normal)
+        to_back = cos_signed > 0.0
+        cos_i = dr.abs(cos_signed)
+        facing = dr.select(to_back, -normal, normal)
+        reflected = dr.normalize(direction + 2.0 * cos_i * facing)
+        if self._mirrors:
+            self._reflect(state, index, reflected, wavelength, cos_i)
+        if self._refractive:
+            incidence = (direction, facing, cos_i, to_back)
+            self._refract(state, index, incidence, reflected, wavelength, media, u)
 
-    Args:
-        flux: Current per-ray flux.
-        k_cur: Current medium extinction coefficient.
-        wl: Per-ray wavelength [um].
-        hit_t: Segment distance [mm] (safe/finite on ``hit_first`` lanes).
-        hit_first: Boolean mask for rays hitting a component or detector.
-        ray_bulk_flux: Running per-ray bulk-absorbed flux accumulator (Float64).
-        mod: Active Dr.Jit backend module.
+    def _reflect(
+        self, state: RayState, index: Any, reflected: Any, wavelength: Any, cos_i: Any
+    ) -> None:
+        """Send rays off mirrors, charging the shortfall to the coating."""
+        for i, surface in self._mirrors:
+            hit = index == i
+            state.d = dr.select(hit, reflected, state.d)
+            if surface.mirror.lossless:
+                continue
+            kept = state.flux * surface.mirror(wavelength, cos_i)
+            lost = self._mod.Float64(state.flux) - self._mod.Float64(kept)
+            state.lose_to_coating(lost, hit)
+            state.flux = dr.select(hit, kept, state.flux)
 
-    Returns:
-        Updated ``(flux, ray_bulk_flux)``.
-    """
-    alpha = (4.0 * math.pi) * k_cur / dr.maximum(wl, 1e-30)
-    # hit_t is in mm; alpha is in 1/um -> multiply by 1e3.
-    transmittance = dr.exp(-alpha * hit_t * 1e3)
-    new_flux = dr.select(hit_first, flux * transmittance, flux)
-    loss = dr.select(hit_first, mod.Float64(flux) - mod.Float64(new_flux), 0.0)
-    return new_flux, ray_bulk_flux + loss
+    def _coated(
+        self, index: Any, to_back: Any, wavelength: Any, cos_i: Any
+    ) -> tuple[Any, Any, Any]:
+        """Look up ``(R, T, coated)`` for the side each ray arrives from."""
+        mod = self._mod
+        r, t, coated = mod.Float(0.0), mod.Float(1.0), mod.Bool(False)
+        for i, surface in self._refractive:
+            for coating, side in zip(
+                surface.coatings, (to_back, ~to_back), strict=True
+            ):
+                if coating is not None:
+                    hit = (index == i) & side
+                    r_side, t_side = coating(wavelength, cos_i)
+                    r = dr.select(hit, r_side, r)
+                    t = dr.select(hit, t_side, t)
+                    coated |= hit
+        return r, t, coated
 
-
-def apply_surface_interactions(
-    *,
-    primitives: tuple[PrimitiveIR, ...],
-    media: tuple[MediumIR, ...],
-    sampling: SamplingPolicy,
-    dx: Any,
-    dy: Any,
-    dz: Any,
-    flux: Any,
-    wl: Any,
-    k_cur: Any,
-    bounce: Any,
-    active: Any,
-    comp_first: Any,
-    comp_idx: Any,
-    nx_w: Any,
-    ny_w: Any,
-    nz_w: Any,
-    ngx_w: Any,
-    ngy_w: Any,
-    ngz_w: Any,
-    ray_id: Any,
-    seed: int,
-    rng_bits: int,
-    ray_abs_flux: Any,
-    ray_coat_flux: Any,
-    mod: Any,
-) -> tuple[Any, Any, Any, Any, Any, Any, Any, Any, Any]:
-    """Apply absorbing, reflective, and refractive IR surface interactions.
-
-    Returns:
-        Updated ``(dx, dy, dz, flux, k_cur, bounce, active, ray_abs_flux,
-        ray_coat_flux)``.
-    """
-    Float = mod.Float
-    UInt32 = mod.UInt32
-    Bool = mod.Bool
-
-    raw_dot = dx * nx_w + dy * ny_w + dz * nz_w
-    cos_theta_i = dr.abs(raw_dot)
-    dot_geom = dx * ngx_w + dy * ngy_w + dz * ngz_w
-    entering_back = dot_geom > 0.0
-
-    # Gather per-hit surface properties (unrolled over SceneIR.primitives).
-    is_abs = Bool(False)
-    is_refl = Bool(False)
-    n_front = Float(1.0)
-    n_back = Float(1.0)
-    track_k = k_cur is not None
-    k_front = Float(0.0)
-    k_back = Float(0.0)
-    has_coat = Bool(False)
-    r_coat = Float(0.0)
-    t_coat = Float(1.0)
-    r_mir = Float(1.0)
-
-    for si, prim in enumerate(primitives):
-        m_si = comp_first & (comp_idx == si)
-        ck = prim.component_kind
-        if ck == "absorbing":
-            is_abs = is_abs | m_si
-        elif ck == "reflective":
-            is_refl = is_refl | m_si
-            rm = eval_mirror_reflectance(prim.mirror_reflectance, wl, cos_theta_i, mod)
-            r_mir = dr.select(m_si, rm, r_mir)
+    def _reflect_probability(self, reflectance: Any) -> Any:
+        """Detached probability of sampling the reflected branch."""
+        if self._policy == "fresnel":
+            p = dr.detach(reflectance)
+        elif self._policy == "auto":
+            p = dr.clip(dr.detach(reflectance), *_AUTO_REFLECT_RANGE)
         else:
-            fm = media[prim.front_medium_id]
-            bm = media[prim.back_medium_id]
-            nf = eval_spectral_table(fm.n_table, wl, mod)
-            nb = eval_spectral_table(bm.n_table, wl, mod)
-            n_front = dr.select(m_si, nf, n_front)
-            n_back = dr.select(m_si, nb, n_back)
-            if track_k:
-                kf = eval_spectral_table(fm.k_table, wl, mod)
-                kb = eval_spectral_table(bm.k_table, wl, mod)
-                k_front = dr.select(m_si, kf, k_front)
-                k_back = dr.select(m_si, kb, k_back)
+            p = self._fixed_probability
+        return dr.clip(p, _MIN_PROBABILITY, 1.0 - _MIN_PROBABILITY)
 
-            if prim.coating_front is not None or prim.coating_back is not None:
-                # Choose side-specific coating table based on entering_back.
-                if prim.coating_front is not None and prim.coating_back is not None:
-                    rf, tf = eval_angular_spectral_table(
-                        prim.coating_front, wl, cos_theta_i, mod
-                    )
-                    rb, tb = eval_angular_spectral_table(
-                        prim.coating_back, wl, cos_theta_i, mod
-                    )
-                    rc = dr.select(entering_back, rf, rb)
-                    tc = dr.select(entering_back, tf, tb)
-                    hc_side = Bool(True)
-                elif prim.coating_front is not None:
-                    rc, tc = eval_angular_spectral_table(
-                        prim.coating_front, wl, cos_theta_i, mod
-                    )
-                    hc_side = entering_back
-                else:
-                    rc, tc = eval_angular_spectral_table(
-                        prim.coating_back, wl, cos_theta_i, mod
-                    )
-                    hc_side = ~entering_back
-                m_coat = m_si & hc_side
-                has_coat = has_coat | m_coat
-                r_coat = dr.select(m_coat, rc, r_coat)
-                t_coat = dr.select(m_coat, tc, t_coat)
+    def _refract(
+        self,
+        state: RayState,
+        index: Any,
+        incidence: tuple[Any, Any, Any, Any],
+        reflected: Any,
+        wavelength: Any,
+        media: MediaSamples,
+        u: Any,
+    ) -> None:
+        """Split rays at dielectric interfaces by sampling one branch.
 
-    abs_hit = comp_first & is_abs
-    refl_hit = comp_first & is_refl
-    refr_hit = comp_first & ~is_abs & ~is_refl
+        The branch is drawn from a detached probability ``p``, and the flux is
+        weighted by the attached ``R / p`` or ``T / (1 - p)``. The derivative
+        of that weight is how the Fresnel terms reach the gradient, even when
+        ``p = R`` makes its value exactly 1.
+        """
+        mod = self._mod
+        direction, facing, cos_i, to_back = incidence
+        hit = mod.Bool(False)
+        n_front, n_back = mod.Float(1.0), mod.Float(1.0)
+        k_front, k_back = mod.Float(0.0), mod.Float(0.0)
+        for i, surface in self._refractive:
+            here = index == i
+            hit |= here
+            n_front = dr.select(here, media.n[surface.front_medium], n_front)
+            n_back = dr.select(here, media.n[surface.back_medium], n_back)
+            if media.k is not None:
+                k_front = dr.select(here, media.k[surface.front_medium], k_front)
+                k_back = dr.select(here, media.k[surface.back_medium], k_back)
 
-    # 1. Absorbing components
-    ray_abs_flux = dr.select(abs_hit, ray_abs_flux + flux, ray_abs_flux)
-    active = active & ~abs_hit
+        n1 = dr.select(to_back, n_front, n_back)
+        n2 = dr.select(to_back, n_back, n_front)
+        ratio = n1 / n2
+        sin2_t = ratio * ratio * dr.maximum(1.0 - cos_i * cos_i, 0.0)
+        total_reflection = sin2_t > 1.0
+        cos_t = dr.sqrt(dr.maximum(1.0 - sin2_t, 1e-12))
+        r_s = (n1 * cos_i - n2 * cos_t) / (n1 * cos_i + n2 * cos_t)
+        r_p = (n2 * cos_i - n1 * cos_t) / (n2 * cos_i + n1 * cos_t)
+        r = 0.5 * (r_s * r_s + r_p * r_p)
+        t = 1.0 - r
+        coated = mod.Bool(False)
+        if any(surface.lossy for _, surface in self._refractive):
+            r_coat, t_coat, coated = self._coated(index, to_back, wavelength, cos_i)
+            r = dr.select(coated, r_coat, r)
+            t = dr.select(coated, t_coat, t)
+            absorbed = dr.maximum(1.0 - r - t, 0.0) * state.flux
+            state.lose_to_coating(mod.Float64(absorbed), coated & ~total_reflection)
 
-    # 2. Specular reflection direction (shared by mirrors and Fresnel reflect)
-    rx = dx - 2.0 * raw_dot * nx_w
-    ry = dy - 2.0 * raw_dot * ny_w
-    rz = dz - 2.0 * raw_dot * nz_w
-    r_inv = dr.rsqrt(rx * rx + ry * ry + rz * rz + 1e-30)
-    rx, ry, rz = rx * r_inv, ry * r_inv, rz * r_inv
+        p = self._reflect_probability(r)
+        reflect = total_reflection | (u < p)
+        weight = dr.select(reflect, r / p, t / dr.maximum(1.0 - p, _MIN_PROBABILITY))
+        if self._policy == "fresnel":
+            # The value is exactly 1 here; do not let rounding leak flux.
+            weight = dr.select(
+                reflect | ~coated, dr.replace_grad(mod.Float(1.0), weight), weight
+            )
+        weight = dr.select(total_reflection, 1.0, weight)
 
-    # 3. Reflective components (mirrors)
-    has_any_refl = any(p.component_kind == "reflective" for p in primitives)
-    if has_any_refl:
-        r_mir_clamped = dr.clip(r_mir, 0.0, 1.0)
-        mir_after = flux * r_mir_clamped
-        mir_loss = flux - mir_after
-        ray_coat_flux = dr.select(refl_hit, ray_coat_flux + mir_loss, ray_coat_flux)
-        flux = dr.select(refl_hit, mir_after, flux)
-        dx = dr.select(refl_hit, rx, dx)
-        dy = dr.select(refl_hit, ry, dy)
-        dz = dr.select(refl_hit, rz, dz)
-
-    # 4. Refractive components (authoritative medium ids, bare Fresnel or coating)
-    n1 = dr.select(entering_back, n_front, n_back)
-    n2 = dr.select(entering_back, n_back, n_front)
-
-    n_ratio = n1 / (n2 + 1e-30)
-    sin2_t = n_ratio * n_ratio * dr.maximum(1.0 - cos_theta_i * cos_theta_i, 0.0)
-    tir = sin2_t > 1.0
-    cos_theta_t = dr.select(tir, Float(0.0), dr.sqrt(dr.maximum(1.0 - sin2_t, 1e-12)))
-
-    rs = (n1 * cos_theta_i - n2 * cos_theta_t) / (
-        n1 * cos_theta_i + n2 * cos_theta_t + 1e-30
-    )
-    rp = (n2 * cos_theta_i - n1 * cos_theta_t) / (
-        n2 * cos_theta_i + n1 * cos_theta_t + 1e-30
-    )
-    r_fresnel = dr.select(tir, Float(1.0), 0.5 * (rs * rs + rp * rp))
-    r_used = dr.select(tir, Float(1.0), dr.select(has_coat, r_coat, r_fresnel))
-    t_used = dr.select(tir, Float(0.0), dr.select(has_coat, t_coat, 1.0 - r_fresnel))
-
-    has_any_coat = any(
-        p.coating_front is not None or p.coating_back is not None for p in primitives
-    )
-    if has_any_coat:
-        coat_loss = dr.maximum(1.0 - r_used - t_used, 0.0) * flux
-        ray_coat_flux = dr.select(
-            refr_hit & has_coat & ~tir, ray_coat_flux + coat_loss, ray_coat_flux
-        )
-
-    p_raw = resolve_reflect_prob(sampling, dr.detach(r_used), mod)
-    p_det = dr.clip(p_raw, 1e-12, 1.0 - 1e-12)
-    u_fresnel = pcg32_uniform(
-        seed, ray_id, bounce, int(EventSlot.FRESNEL_BRANCH), mod, max_bits=rng_bits
-    )
-    do_reflect = (u_fresnel < p_det) | tir
-    if sampling.reflect_prob == "fresnel":
-        # When sampling with p == R, bare Fresnel has unit weight exactly and
-        # coatings with R + T <= 1 only need the shortfall on the transmit side.
-        coat_t_w = t_used / dr.maximum(1.0 - p_det, 1e-12)
-        w_fresnel = dr.select(
-            tir | ~has_coat,
-            Float(1.0),
-            dr.select(do_reflect, Float(1.0), coat_t_w),
-        )
-    else:
-        w_fresnel = dr.select(
-            tir,
-            Float(1.0),
-            dr.select(do_reflect, r_used / p_det, t_used / (1.0 - p_det)),
-        )
-    flux = dr.select(refr_hit, flux * w_fresnel, flux)
-
-    sign_n = dr.select(raw_dot < 0.0, Float(1.0), Float(-1.0))
-    fnx, fny, fnz = nx_w * sign_n, ny_w * sign_n, nz_w * sign_n
-    k_refr = n_ratio * cos_theta_i - cos_theta_t
-    tx = n_ratio * dx + k_refr * fnx
-    ty = n_ratio * dy + k_refr * fny
-    tz = n_ratio * dz + k_refr * fnz
-    t_inv = dr.rsqrt(tx * tx + ty * ty + tz * tz + 1e-30)
-    tx, ty, tz = tx * t_inv, ty * t_inv, tz * t_inv
-
-    ndx = dr.select(do_reflect, rx, tx)
-    ndy = dr.select(do_reflect, ry, ty)
-    ndz = dr.select(do_reflect, rz, tz)
-    dx = dr.select(refr_hit, ndx, dx)
-    dy = dr.select(refr_hit, ndy, dy)
-    dz = dr.select(refr_hit, ndz, dz)
-    if track_k:
-        k1 = dr.select(entering_back, k_front, k_back)
-        k2 = dr.select(entering_back, k_back, k_front)
-        k_cur = dr.select(refr_hit, dr.select(do_reflect, k1, k2), k_cur)
-
-    bounce = dr.select(comp_first, bounce + UInt32(1), bounce)
-    return (
-        dx,
-        dy,
-        dz,
-        flux,
-        k_cur,
-        bounce,
-        active,
-        ray_abs_flux,
-        ray_coat_flux,
-    )
+        refracted = dr.normalize(ratio * direction + (ratio * cos_i - cos_t) * facing)
+        state.d = dr.select(hit, dr.select(reflect, reflected, refracted), state.d)
+        state.flux = dr.select(hit, state.flux * weight, state.flux)
+        if media.k is not None:
+            crosses_to_back = to_back ^ reflect
+            k_next = dr.select(crosses_to_back, k_back, k_front)
+            state.k = dr.select(hit, k_next, state.k)

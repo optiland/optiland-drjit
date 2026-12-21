@@ -1,26 +1,77 @@
 # optiland-drjit
 
-Dr.Jit CPU (LLVM) and GPU (CUDA) backend plugin for [Optiland](https://github.com/optiland/optiland) non-sequential ray tracing, with Path Replay Backpropagation (PRB) for large-scale differentiable optics.
+A [Dr.Jit](https://drjit.readthedocs.io) backend for [Optiland](https://github.com/optiland/optiland) non-sequential ray tracing. It compiles a scene into one GPU (CUDA) or CPU (LLVM) kernel, and it computes gradients of detector images with respect to surface shape by replaying the traced paths.
 
-> **Status:** Early setup (P0 spike / P1 skeleton).
+> **Status:** unreleased. It needs an Optiland version with the non-sequential backend registry (IR schema 3 to 5), which is newer than the 0.7.0 release.
 
-## Installation (Development)
+## Use
+
+Installing the package registers the backend. Existing scenes need no change:
+
+```python
+result = scene.trace(num_rays=10_000_000, backend="drjit")  # CUDA, else LLVM
+result = scene.trace(num_rays=10_000_000, backend="auto")   # fastest backend that supports the scene
+```
+
+To choose the target, pass an instance: `backend=DrJitBackend("llvm")`.
+
+With `backend="drjit"`, a scene that uses an unsupported feature raises `UnsupportedSceneError` with a list of every problem. With `backend="auto"` it runs on Optiland's reference engine instead, and `result.diagnostics.engine` says why. No feature is ignored silently.
+
+## What is supported
+
+| | Supported | Not yet |
+|---|---|---|
+| Surfaces | plane, annulus, conic, sphere, frustum, bicubic B-spline sag | other freeforms, meshes |
+| Interactions | Fresnel, tabulated coatings and mirrors, absorption | BSDF scattering, bounded splitting |
+| Sources | collimated, point, extended; line spectra | ray files, IES |
+| Detectors | irradiance with hard, bilinear or Gaussian splat | far field, spectral, ray database |
+| Paths | | path recording, signatures, filters |
+
+Results agree with the NumPy reference engine statistically, not bit for bit: random numbers are identical, but geometry is computed in float32. The energy ledger and images are accumulated in float64.
+
+## Gradients
+
+In Torch mode, detector images carry an autograd graph to these parameters: radius and conic constant, B-spline coefficients, source flux, and the `to_world` matrices of the scene IR. `NSQOptimizationProblem` works unchanged. Any other tensor that requires a gradient is an error, including material and coating data.
+
+Three limits to know about:
+
+- Optiland detaches coordinate systems when it lowers a scene, so gradients of position and tilt do not reach `scene.trace()` yet. They work only for a scene IR that you build yourself.
+- As in every method of this kind, the gradient misses light that enters or leaves an aperture as the surface moves.
+- Use a `bilinear` or `gaussian` splat. A `hard` splat has no gradient with respect to where a ray lands.
+
+Replay memory does not grow with the path length and hardly with the number of rays: 10 million rays through a 64 x 64 B-spline used less than 0.1 GB of GPU memory.
+
+## Speed
+
+From `scripts/benchmark_reference.py` on a laptop (RTX 3070 Laptop, Core i7-12700H), depth 16, with the scene rebuilt and a new seed on every repetition. Other programs were running, and clocks on this machine change the figures by a factor of two or more, so read them as orders of magnitude.
+
+| Target | Task | Rays | Engine | Total |
+|---|---|---|---|---|
+| CUDA | forward, lens | 1e6 | 0.016 s | 0.16 s |
+| CUDA | forward, lens | 1e7 | 0.095 s | 0.22 s |
+| CUDA | gradient step, 64 x 64 B-spline | 1e6 | 0.11 s | 0.70 s |
+| CUDA | gradient step, 64 x 64 B-spline | 1e7 | 0.43 s | 1.04 s |
+| LLVM | forward, lens | 1e6 | 0.087 s | 0.20 s |
+| LLVM | gradient step, 64 x 64 B-spline | 1e6 | 0.58 s | 1.03 s |
+
+"Engine" is the time in this package. "Total" adds what Optiland needs to build, check and lower the scene, which does not depend on the number of rays. The first call compiles the kernels, which takes one to three seconds the first time. Later calls reuse them, also when the seed or any parameter value changes.
+
+## Install for development
 
 ```powershell
 uv venv --python 3.13 .venv
-.venv\Scripts\python.exe -m pip install -e ".[dev]"
-# Or with uv:
-uv pip install --python .venv\Scripts\python.exe -e ".[dev]" -e C:\Users\kdani\Documents\Python_Scripts\optiland
+uv pip install --python .venv -e ".[dev]" -e path\to\optiland
 ```
 
-### LLVM Backend Note
-
-On systems without a CUDA-capable NVIDIA GPU, Dr.Jit falls back to its LLVM CPU backend, which requires a system LLVM shared library (`DRJIT_LIBLLVM_PATH` if not on the default library search path).
-
-## Testing & Linting
+Gradients need PyTorch, which the `gradients` extra installs. The CPU target needs the LLVM shared library. If Dr.Jit does not find it, set `DRJIT_LIBLLVM_PATH`, for example to `C:\Program Files\LLVM\bin\LLVM-C.dll`.
 
 ```powershell
 .venv\Scripts\python.exe -m pytest -m "not gpu"
+.venv\Scripts\python.exe -m pytest -m gpu
 .venv\Scripts\python.exe -m ruff check .
 .venv\Scripts\python.exe -m ruff format --check .
 ```
+
+## How it works
+
+`backend.py` receives a scene, lowers it to Optiland's `SceneIR` and checks it (`support.py`, `parameters.py`). `scene.py` uploads it. `kernel.py` holds the only bounce loop. The forward trace (`forward.py`) and the gradient replay (`prb.py`) both run that loop and differ only in what they do at a detector. To add a surface, source or splat, implement the base class and add it to the registry in the same module.

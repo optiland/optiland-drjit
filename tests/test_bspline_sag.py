@@ -29,7 +29,7 @@ from optiland.nonsequential.ir import lower
 from optiland.nonsequential.testing import compare_results
 
 from optiland_drjit import DrJitBackend
-from optiland_drjit.primitives import intersect_bspline_sag
+from optiland_drjit.primitives import PRIMITIVES
 
 
 def _require_llvm() -> None:
@@ -269,47 +269,47 @@ def test_reverse_and_retro_reflection_parity_llvm() -> None:
     _assert_parity(rev, "llvm", max_depth=4)
 
 
-def test_domain_and_aperture_masking_direct() -> None:
-    """Out-of-domain and out-of-aperture rays are cleanly rejected."""
+@pytest.mark.parametrize(
+    ("half_width", "aperture_radius", "origins", "expected"),
+    [
+        (
+            2.0,
+            5.0,
+            [(0.0, 0.0), (1.5, -1.5), (2.5, 0.0), (-2.2, 0.0), (0.0, 2.3)],
+            [True, True, False, False, False],
+        ),
+        (
+            5.0,
+            2.0,
+            [(0.0, 0.0), (1.9, 0.0), (2.1, 0.0), (0.0, 2.5), (1.6, 1.6)],
+            [True, True, False, False, False],
+        ),
+    ],
+    ids=["domain", "aperture"],
+)
+def test_domain_and_aperture_masking(
+    half_width: float,
+    aperture_radius: float,
+    origins: list[tuple[float, float]],
+    expected: list[bool],
+) -> None:
+    """Rays outside the domain or the clear aperture miss the surface."""
     _require_llvm()
     mod = _get_mod("llvm")
-    Float = mod.Float
-
-    params_dom = {
+    params = {
         "radius": float("inf"),
         "conic": 0.0,
-        "domain": [-2.0, 2.0, -2.0, 2.0],
-        "coefficients": np.zeros((5, 5), dtype=np.float32),
-        "aperture_radius": 5.0,
+        "domain": [-half_width, half_width, -half_width, half_width],
+        "coefficients": np.zeros((5, 5)),
+        "aperture_radius": aperture_radius,
     }
-    ox = Float([0.0, 1.5, 2.5, -2.2, 0.0])
-    oy = Float([0.0, -1.5, 0.0, 0.0, 2.3])
-    oz = Float([-5.0] * 5)
-    dx = Float([0.0] * 5)
-    dy = Float([0.0] * 5)
-    dz = Float([1.0] * 5)
-    _, _, _, _, _, _, _, hit_dom = intersect_bspline_sag(
-        ox, oy, oz, dx, dy, dz, Float(1e-5), params_dom, mod
+    x, y = np.array(origins, dtype=np.float32).T
+    hit = PRIMITIVES["bspline_sag"](params, mod).intersect(
+        mod.Array3f(mod.Float(x), mod.Float(y), -5.0),
+        mod.Array3f(0.0, 0.0, 1.0),
+        mod.Float(1e-5),
     )
-    np.testing.assert_array_equal(
-        np.asarray(hit_dom), np.array([True, True, False, False, False])
-    )
-
-    params_ap = {
-        "radius": float("inf"),
-        "conic": 0.0,
-        "domain": [-5.0, 5.0, -5.0, 5.0],
-        "coefficients": np.zeros((5, 5), dtype=np.float32),
-        "aperture_radius": 2.0,
-    }
-    ox_ap = Float([0.0, 1.9, 2.1, 0.0, 1.6])
-    oy_ap = Float([0.0, 0.0, 0.0, 2.5, 1.6])
-    _, _, _, _, _, _, _, hit_ap = intersect_bspline_sag(
-        ox_ap, oy_ap, oz, dx, dy, dz, Float(1e-5), params_ap, mod
-    )
-    np.testing.assert_array_equal(
-        np.asarray(hit_ap), np.array([True, True, False, False, False])
-    )
+    np.testing.assert_array_equal(np.asarray(hit.valid), expected)
 
 
 def test_sag_newton_strictly_rejected_and_auto_fallback() -> None:

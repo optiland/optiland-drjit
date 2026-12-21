@@ -1,815 +1,325 @@
-"""Single-megakernel Dr.Jit forward ray tracer consuming ``SceneIR``.
+"""The bounce loop: one symbolic megakernel for tracing and for replay.
 
-Implements a symbolic ``dr.while_loop`` megakernel with per-lane termination,
-scene-scaled float32 self-intersection thresholds, normalized per-ray launch
-weights flushed to float64 host accumulators (at most ``2**24`` rays per
-launch), and float64 energy-ledger closure.
+:func:`trace_rays` follows rays until they end. What a detector hit does is up
+to a :class:`Recorder`: the forward trace accumulates images, the gradient
+replay reads a gradient image. Both therefore follow identical paths.
 """
 
 from __future__ import annotations
 
-import time
-from typing import TYPE_CHECKING, Any, Literal
+from abc import ABC, abstractmethod
+from dataclasses import dataclass
+from enum import IntEnum
+from typing import TYPE_CHECKING, Any
 
 import drjit as dr
-import numpy as np
-from optiland.nonsequential._utils import distribute_ray_budget
-from optiland.nonsequential.diagnostics import DetectorDiagnostic, Diagnostics
 from optiland.nonsequential.rng import EventSlot
-from optiland.nonsequential.tracer import SimulationResult
 
-from optiland_drjit.detectors import (
-    build_irradiance_map,
-    intersect_irradiance_detector,
-    splat_irradiance_hit,
-)
-from optiland_drjit.interactions import (
-    apply_bulk_absorption,
-    apply_surface_interactions,
-)
-from optiland_drjit.primitives import (
-    extract_transform,
-    intersect_primitive,
-    local_to_world_dir,
-    primitive_extent,
-    world_to_local_dir,
-    world_to_local_pt,
-)
-from optiland_drjit.rng import pcg32_uniform
-from optiland_drjit.sources import generate_emitter_rays
+from optiland_drjit.interactions import attenuate
+from optiland_drjit.rng import KeyedRng
+from optiland_drjit.sources import GAUSSIAN_ATTEMPTS
 
 if TYPE_CHECKING:
-    from optiland.nonsequential.ir.scene_ir import EmitterIR, SceneIR
+    from collections.abc import Iterator, Sequence
 
-Variant = Literal["cuda", "llvm"]
-_RR_SURVIVE_FLOOR = 0.05
-_MAX_LAUNCH_RAYS = 1 << 24
-_UNDERSAMPLED_HITS_PER_PIXEL = 10.0
-_TARGET_HITS_PER_PIXEL = 400.0
+    from optiland.nonsequential.ir.scene_ir import SamplingPolicy
 
+    from optiland_drjit.detectors import IrradianceSensor
+    from optiland_drjit.scene import DeviceScene
 
-def _get_backend_module(variant: Variant) -> Any:
-    """Import and return the Dr.Jit backend module for ``variant``."""
-    if variant == "cuda":
-        import drjit.cuda as mod  # noqa: PLC0415
-
-        return mod
-    if variant == "llvm":
-        import drjit.llvm as mod  # noqa: PLC0415
-
-        return mod
-    raise ValueError(f"Unsupported variant {variant!r}; expected 'cuda' or 'llvm'.")
+_MIN_SURVIVAL = 0.05
+_SELF_HIT_ULPS = 25.0
 
 
-def _compute_scene_scale(ir: SceneIR) -> float:
-    """Compute a conservative coordinate-extent floor for self-intersection eps."""
-    scale = 1.0
-    for em in ir.emitters:
-        t_pos, _ = extract_transform(em.to_world)
-        ap = max(
-            float(em.params.get("aperture_radius") or 0.0),
-            0.5 * float(em.params.get("width") or 0.0),
-            0.5 * float(em.params.get("height") or 0.0),
-        )
-        scale = max(scale, max(abs(c) for c in t_pos) + ap)
-    for prim in ir.primitives:
-        t_pos, _ = extract_transform(prim.to_world)
-        scale = max(scale, max(abs(c) for c in t_pos) + primitive_extent(prim))
-    for sensor in ir.sensors:
-        t_pos, _ = extract_transform(sensor.to_world)
-        ext = max(
-            0.5 * float(sensor.params.get("width", 0.0)),
-            0.5 * float(sensor.params.get("height", 0.0)),
-        )
-        scale = max(scale, max(abs(c) for c in t_pos) + ext)
-    return scale
+class RayStatus(IntEnum):
+    """Where a ray is, or how it ended."""
+
+    ACTIVE = 0
+    DETECTED = 1
+    ABSORBED = 2
+    ESCAPED = 3
+    DEPTH_LIMIT = 4
+    ROULETTE = 5
 
 
-def _scene_has_bulk_absorption(ir: SceneIR) -> bool:
-    """Return True if any medium in ``ir`` has a positive extinction coefficient."""
-    return any(
-        m.k_table is not None and bool(np.any(m.k_table.values > 0.0)) for m in ir.media
-    )
+@dataclass
+class RayState:
+    """Everything a ray carries from one bounce to the next.
+
+    Every field costs registers and, in the gradient replay, a stored value per
+    bounce. Optional fields are None when the scene does not need them.
+    A ray ends exactly once, so its final ``flux`` and ``status`` replace
+    separate per-ray sums for each way of ending.
+
+    Attributes:
+        o: World origin [mm].
+        d: World unit direction.
+        flux: Carried flux, as a fraction of the launched flux.
+        bounce: Surface and detector hits so far.
+        status: :class:`RayStatus` as ``UInt32``. (A ``Bool`` state variable
+            breaks LLVM reverse-mode loops in Dr.Jit 1.5.)
+        k: Extinction coefficient of the current medium.
+        coating_loss: Flux absorbed in coatings and mirrors. This and the next
+            field are float64: they add up many small steps.
+        bulk_loss: Flux absorbed in media.
+        loss: Contribution to the scalar loss, in the gradient replay.
+    """
+
+    o: Any
+    d: Any
+    flux: Any
+    bounce: Any
+    status: Any
+    k: Any = None
+    coating_loss: Any = None
+    bulk_loss: Any = None
+    loss: Any = None
+
+    @property
+    def active(self) -> Any:
+        """Mask of the rays still travelling."""
+        return self.status == int(RayStatus.ACTIVE)
+
+    def finish(self, mask: Any, status: RayStatus) -> None:
+        """Set the final status of the active rays in ``mask``."""
+        self.status = dr.select(mask & self.active, int(status), self.status)
+
+    def lose_to_coating(self, loss: Any, mask: Any) -> None:
+        """Book float64 flux absorbed in a coating, if this trace keeps a ledger."""
+        if self.coating_loss is not None:
+            self.coating_loss += dr.select(mask, loss, 0.0)
 
 
-def _trace_launch(
-    ir: SceneIR,
-    emitter: EmitterIR,
-    num_rays_launch: int,
-    ray_id_offset: int,
-    flux_per_ray: float,
-    max_depth: int,
-    min_flux_fraction: float,
-    seed: int,
-    scene_scale: float,
-    has_bulk: bool,
-    mod: Any,
-) -> dict[str, Any]:
-    """Execute one Dr.Jit symbolic-loop megakernel launch for one emitter."""
-    Float = mod.Float
-    Int32 = mod.Int32
-    UInt32 = mod.UInt32
+class Recorder(ABC):
+    """What a trace does with its hits."""
 
-    ray_id = dr.arange(UInt32, num_rays_launch) + UInt32(ray_id_offset)
-    ox, oy, oz, dx, dy, dz, wl, k_init = generate_emitter_rays(
-        emitter, seed, ray_id, num_rays_launch, ir.media, mod
-    )
+    keeps_ledger: bool
+    """Whether to accumulate coating and bulk losses."""
 
-    # Normalized per-ray weight = 1.0 in float32; scaled by flux_per_ray on host.
-    flux = dr.ones(Float, num_rays_launch)
-    bounce = dr.zeros(UInt32, num_rays_launch)
-    # Keep active as UInt32 (0/1) in loop state (Dr.Jit 1.5.0 LLVM workaround).
-    active_u32 = dr.full(UInt32, 1, num_rays_launch)
+    @abstractmethod
+    def on_detector(
+        self,
+        state: RayState,
+        index: int,
+        sensor: IrradianceSensor,
+        position: tuple[Any, Any],
+        mask: Any,
+    ) -> None:
+        """Handle rays in ``mask`` that hit detector ``index``.
 
-    ray_abs_flux = dr.zeros(Float, num_rays_launch)
-    ray_coat_flux = dr.zeros(Float, num_rays_launch)
-    ray_esc_flux = dr.zeros(Float, num_rays_launch)
-    ray_depth_flux = dr.zeros(Float, num_rays_launch)
-    ray_rr_flux = dr.zeros(Float, num_rays_launch)
+        Args:
+            state: Ray state on arrival; may be updated in place.
+            index: Detector index.
+            sensor: The detector.
+            position: Hit position ``(px, py)`` in pixels.
+            mask: Rays that hit it.
+        """
 
-    det_sizes = [
-        int(s.params["num_pixels_x"]) * int(s.params["num_pixels_y"])
-        for s in ir.sensors
-    ]
-    det_flux_bufs = [dr.zeros(mod.Float64, sz) for sz in det_sizes]
-    det_sq_bufs = [dr.zeros(Float, sz) for sz in det_sizes]
-    det_hit_bufs = [dr.zeros(UInt32, sz) for sz in det_sizes]
-    prim_hit_buf = dr.zeros(UInt32, max(1, len(ir.primitives)))
-
-    rr_thresh = max(float(min_flux_fraction), float(ir.sampling.rr_start_flux))
-    rng_bits = max(1, int(max_depth).bit_length())
-    ulp_scale = 25.0 * dr.epsilon(Float)
-
-    prim_tfs = [extract_transform(p.to_world) for p in ir.primitives]
-    det_tfs = [extract_transform(s.to_world) for s in ir.sensors]
-
-    def _step_common(
-        ox: Any,
-        oy: Any,
-        oz: Any,
-        dx: Any,
-        dy: Any,
-        dz: Any,
-        flux: Any,
-        k_cur: Any | None,
-        bounce: Any,
-        active_u32: Any,
-        ray_abs_flux: Any,
-        ray_coat_flux: Any,
-        ray_bulk_flux: Any | None,
-        ray_esc_flux: Any,
-        ray_depth_flux: Any,
-        ray_rr_flux: Any,
-    ) -> tuple[Any, ...]:
-        active = active_u32 != 0
-        mag = dr.maximum(
-            dr.maximum(dr.abs(ox), dr.abs(oy)),
-            dr.maximum(dr.abs(oz), Float(scene_scale)),
-        )
-        eps = ulp_scale * mag
-        inf_val = Float(float("inf"))
-
-        # 1. Nearest component intersection (unrolled over SceneIR.primitives)
-        t_comp = inf_val
-        comp_idx = Int32(-1)
-        nx_w = Float(0.0)
-        ny_w = Float(0.0)
-        nz_w = Float(0.0)
-        ngx_w = Float(0.0)
-        ngy_w = Float(0.0)
-        ngz_w = Float(0.0)
-
-        for si, prim in enumerate(ir.primitives):
-            tf = prim_tfs[si]
-            lox, loy, loz = world_to_local_pt(ox, oy, oz, tf)
-            ldx, ldy, ldz = world_to_local_dir(dx, dy, dz, tf)
-            t_s, lnx, lny, lnz, lngx, lngy, lngz, hit_s = intersect_primitive(
-                lox, loy, loz, ldx, ldy, ldz, eps, prim, mod
-            )
-            wnx, wny, wnz = local_to_world_dir(lnx, lny, lnz, tf)
-            wngx, wngy, wngz = local_to_world_dir(lngx, lngy, lngz, tf)
-            better = hit_s & (t_s < t_comp)
-            t_comp = dr.select(better, t_s, t_comp)
-            comp_idx = dr.select(better, Int32(si), comp_idx)
-            nx_w = dr.select(better, wnx, nx_w)
-            ny_w = dr.select(better, wny, ny_w)
-            nz_w = dr.select(better, wnz, nz_w)
-            ngx_w = dr.select(better, wngx, ngx_w)
-            ngy_w = dr.select(better, wngy, ngy_w)
-            ngz_w = dr.select(better, wngz, ngz_w)
-
-        # 2. Nearest detector intersection
-        t_det = inf_val
-        det_idx = Int32(-1)
-        det_hx = Float(0.0)
-        det_hy = Float(0.0)
-        for di, sensor in enumerate(ir.sensors):
-            tf = det_tfs[di]
-            lox, loy, loz = world_to_local_pt(ox, oy, oz, tf)
-            ldx, ldy, ldz = world_to_local_dir(dx, dy, dz, tf)
-            t_d, hx_d, hy_d, hit_d = intersect_irradiance_detector(
-                lox, loy, loz, ldx, ldy, ldz, eps, sensor, mod
-            )
-            better_d = hit_d & (t_d < t_det)
-            t_det = dr.select(better_d, t_d, t_det)
-            det_idx = dr.select(better_d, Int32(di), det_idx)
-            det_hx = dr.select(better_d, hx_d, det_hx)
-            det_hy = dr.select(better_d, hy_d, det_hy)
-
-        any_comp = comp_idx >= 0
-        any_det = det_idx >= 0
-        comp_closer = t_comp <= t_det
-        det_first = active & any_det & (~any_comp | ~comp_closer)
-        comp_first = active & any_comp & ~det_first
-        escaped = active & ~any_comp & ~any_det
-        hit_first = comp_first | det_first
-
-        if ir.primitives:
-            # Non-atomic write: we only need a boolean "was hit" flag per primitive.
-            dr.scatter(
-                prim_hit_buf,
-                UInt32(1),
-                UInt32(dr.maximum(comp_idx, Int32(0))),
-                comp_first,
-            )
-
-        # 3. Beer-Lambert bulk absorption BEFORE detector or surface interaction
-        safe_tc = dr.select(comp_first, t_comp, Float(0.0))
-        safe_td = dr.select(det_first, t_det, Float(0.0))
-        if has_bulk:
-            hit_t = dr.select(comp_first, safe_tc, safe_td)
-            flux, ray_bulk_flux = apply_bulk_absorption(
-                flux, k_cur, wl, hit_t, hit_first, ray_bulk_flux, mod
-            )
-
-        # 4. Detector recording and ray advancement
-        for di, sensor in enumerate(ir.sensors):
-            hit_di = det_first & (det_idx == di)
-            splat_irradiance_hit(
-                det_flux_bufs[di],
-                det_sq_bufs[di],
-                det_hit_bufs[di],
-                det_hx,
-                det_hy,
-                flux,
-                hit_di,
-                sensor,
-                mod,
-            )
-            if sensor.absorb:
-                active = active & ~hit_di
-            else:
-                ox = dr.select(hit_di, ox + safe_td * dx, ox)
-                oy = dr.select(hit_di, oy + safe_td * dy, oy)
-                oz = dr.select(hit_di, oz + safe_td * dz, oz)
-        bounce = dr.select(det_first, bounce + UInt32(1), bounce)
-
-        # 5. Component position advance and interactions
-        ox = dr.select(comp_first, ox + safe_tc * dx, ox)
-        oy = dr.select(comp_first, oy + safe_tc * dy, oy)
-        oz = dr.select(comp_first, oz + safe_tc * dz, oz)
-        (
-            dx,
-            dy,
-            dz,
-            flux,
-            k_cur,
-            bounce,
-            active,
-            ray_abs_flux,
-            ray_coat_flux,
-        ) = apply_surface_interactions(
-            primitives=ir.primitives,
-            media=ir.media,
-            sampling=ir.sampling,
-            dx=dx,
-            dy=dy,
-            dz=dz,
-            flux=flux,
-            wl=wl,
-            k_cur=k_cur,
-            bounce=bounce,
-            active=active,
-            comp_first=comp_first,
-            comp_idx=comp_idx,
-            nx_w=nx_w,
-            ny_w=ny_w,
-            nz_w=nz_w,
-            ngx_w=ngx_w,
-            ngy_w=ngy_w,
-            ngz_w=ngz_w,
-            ray_id=ray_id,
-            seed=seed,
-            rng_bits=rng_bits,
-            ray_abs_flux=ray_abs_flux,
-            ray_coat_flux=ray_coat_flux,
-            mod=mod,
-        )
-
-        # 6. Escaped & max-depth termination
-        ray_esc_flux = dr.select(escaped, ray_esc_flux + flux, ray_esc_flux)
-        active = active & ~escaped
-
-        depth_killed = active & (bounce >= max_depth)
-        ray_depth_flux = dr.select(depth_killed, ray_depth_flux + flux, ray_depth_flux)
-        active = active & ~depth_killed
-
-        # 7. Russian roulette
-        rr_cand = active & (flux < rr_thresh) & (flux > 0.0)
-        survive_prob = dr.clip(
-            dr.detach(flux) / max(rr_thresh, 1e-30), _RR_SURVIVE_FLOOR, 1.0
-        )
-        u_rr = pcg32_uniform(
-            seed, ray_id, bounce, int(EventSlot.RR), mod, max_bits=rng_bits
-        )
-        rr_survive = u_rr < survive_prob
-        rr_killed = rr_cand & ~rr_survive
-        rr_boost = rr_cand & rr_survive
-        ray_rr_flux = dr.select(rr_killed, ray_rr_flux + flux, ray_rr_flux)
-        flux = dr.select(rr_boost, flux / survive_prob, flux)
-        active = active & ~rr_killed
-
-        active_out = dr.select(active, UInt32(1), UInt32(0))
-        if has_bulk:
-            return (
-                ox,
-                oy,
-                oz,
-                dx,
-                dy,
-                dz,
-                flux,
-                k_cur,
-                bounce,
-                active_out,
-                ray_abs_flux,
-                ray_coat_flux,
-                ray_bulk_flux,
-                ray_esc_flux,
-                ray_depth_flux,
-                ray_rr_flux,
-            )
-        return (
-            ox,
-            oy,
-            oz,
-            dx,
-            dy,
-            dz,
-            flux,
-            bounce,
-            active_out,
-            ray_abs_flux,
-            ray_coat_flux,
-            ray_esc_flux,
-            ray_depth_flux,
-            ray_rr_flux,
-        )
-
-    if has_bulk:
-        ray_bulk_flux_init = dr.zeros(mod.Float64, num_rays_launch)
-
-        def cond_bulk(
-            ox: Any,
-            oy: Any,
-            oz: Any,
-            dx: Any,
-            dy: Any,
-            dz: Any,
-            flux: Any,
-            k_cur: Any,
-            bounce: Any,
-            active_u32: Any,
-            ray_abs_flux: Any,
-            ray_coat_flux: Any,
-            ray_bulk_flux: Any,
-            ray_esc_flux: Any,
-            ray_depth_flux: Any,
-            ray_rr_flux: Any,
-        ) -> Any:
-            return active_u32 != 0
-
-        def body_bulk(
-            ox: Any,
-            oy: Any,
-            oz: Any,
-            dx: Any,
-            dy: Any,
-            dz: Any,
-            flux: Any,
-            k_cur: Any,
-            bounce: Any,
-            active_u32: Any,
-            ray_abs_flux: Any,
-            ray_coat_flux: Any,
-            ray_bulk_flux: Any,
-            ray_esc_flux: Any,
-            ray_depth_flux: Any,
-            ray_rr_flux: Any,
-        ) -> tuple[Any, ...]:
-            return _step_common(
-                ox,
-                oy,
-                oz,
-                dx,
-                dy,
-                dz,
-                flux,
-                k_cur,
-                bounce,
-                active_u32,
-                ray_abs_flux,
-                ray_coat_flux,
-                ray_bulk_flux,
-                ray_esc_flux,
-                ray_depth_flux,
-                ray_rr_flux,
-            )
-
-        state_out = dr.while_loop(
-            state=(
-                ox,
-                oy,
-                oz,
-                dx,
-                dy,
-                dz,
-                flux,
-                k_init,
-                bounce,
-                active_u32,
-                ray_abs_flux,
-                ray_coat_flux,
-                ray_bulk_flux_init,
-                ray_esc_flux,
-                ray_depth_flux,
-                ray_rr_flux,
-            ),
-            cond=cond_bulk,
-            body=body_bulk,
-            max_iterations=max_depth,
-        )
-        (
-            _ox,
-            _oy,
-            _oz,
-            _dx,
-            _dy,
-            _dz,
-            _flux,
-            _k_cur,
-            _bounce,
-            _active,
-            ray_abs_flux,
-            ray_coat_flux,
-            ray_bulk_flux,
-            ray_esc_flux,
-            ray_depth_flux,
-            ray_rr_flux,
-        ) = state_out
-        bulk_tot = float(np.asarray(ray_bulk_flux, dtype=np.float64).sum())
-    else:
-
-        def cond_nobulk(
-            ox: Any,
-            oy: Any,
-            oz: Any,
-            dx: Any,
-            dy: Any,
-            dz: Any,
-            flux: Any,
-            bounce: Any,
-            active_u32: Any,
-            ray_abs_flux: Any,
-            ray_coat_flux: Any,
-            ray_esc_flux: Any,
-            ray_depth_flux: Any,
-            ray_rr_flux: Any,
-        ) -> Any:
-            return active_u32 != 0
-
-        def body_nobulk(
-            ox: Any,
-            oy: Any,
-            oz: Any,
-            dx: Any,
-            dy: Any,
-            dz: Any,
-            flux: Any,
-            bounce: Any,
-            active_u32: Any,
-            ray_abs_flux: Any,
-            ray_coat_flux: Any,
-            ray_esc_flux: Any,
-            ray_depth_flux: Any,
-            ray_rr_flux: Any,
-        ) -> tuple[Any, ...]:
-            return _step_common(
-                ox,
-                oy,
-                oz,
-                dx,
-                dy,
-                dz,
-                flux,
-                None,
-                bounce,
-                active_u32,
-                ray_abs_flux,
-                ray_coat_flux,
-                None,
-                ray_esc_flux,
-                ray_depth_flux,
-                ray_rr_flux,
-            )
-
-        state_out = dr.while_loop(
-            state=(
-                ox,
-                oy,
-                oz,
-                dx,
-                dy,
-                dz,
-                flux,
-                bounce,
-                active_u32,
-                ray_abs_flux,
-                ray_coat_flux,
-                ray_esc_flux,
-                ray_depth_flux,
-                ray_rr_flux,
-            ),
-            cond=cond_nobulk,
-            body=body_nobulk,
-            max_iterations=max_depth,
-        )
-        (
-            _ox,
-            _oy,
-            _oz,
-            _dx,
-            _dy,
-            _dz,
-            _flux,
-            _bounce,
-            _active,
-            ray_abs_flux,
-            ray_coat_flux,
-            ray_esc_flux,
-            ray_depth_flux,
-            ray_rr_flux,
-        ) = state_out
-        bulk_tot = 0.0
-
-    dr.sync_thread()
-
-    abs_np = np.asarray(ray_abs_flux, dtype=np.float64)
-    coat_np = np.asarray(ray_coat_flux, dtype=np.float64)
-    esc_np = np.asarray(ray_esc_flux, dtype=np.float64)
-    depth_np = np.asarray(ray_depth_flux, dtype=np.float64)
-    rr_np = np.asarray(ray_rr_flux, dtype=np.float64)
-
-    return {
-        "flux_maps": [
-            np.asarray(b, dtype=np.float64) * flux_per_ray for b in det_flux_bufs
-        ],
-        "sq_maps": [
-            np.asarray(b, dtype=np.float64) * (flux_per_ray * flux_per_ray)
-            for b in det_sq_bufs
-        ],
-        "hit_counts": [int(np.asarray(b, dtype=np.uint64).sum()) for b in det_hit_bufs],
-        "prim_hits": np.asarray(prim_hit_buf, dtype=np.uint64),
-        "abs_flux": float(abs_np.sum()) * flux_per_ray,
-        "coat_flux": float(coat_np.sum()) * flux_per_ray,
-        "bulk_flux": bulk_tot * flux_per_ray,
-        "esc_flux": float(esc_np.sum()) * flux_per_ray,
-        "depth_flux": float(depth_np.sum()) * flux_per_ray,
-        "rr_flux": float(rr_np.sum()) * flux_per_ray,
-        "abs_count": int(np.count_nonzero(abs_np > 0.0)),
-        "esc_count": int(np.count_nonzero(esc_np > 0.0)),
-        "depth_count": int(np.count_nonzero(depth_np > 0.0)),
-        "rr_count": int(np.count_nonzero(rr_np > 0.0)),
-    }
+    def on_surface(self, index: Any, mask: Any) -> None:  # noqa: B027 -- optional
+        """Handle rays in ``mask`` that reached surface ``index``."""
 
 
-def _median_rel_error(result: object) -> float | None:
-    """Compute median relative standard error over lit bins of a detector."""
-    rel = getattr(result, "relative_error", None)
-    if rel is None:
-        return None
-    finite = np.asarray(rel)[np.isfinite(rel)]
-    return float(np.median(finite)) if finite.size else None
+@dataclass(frozen=True)
+class TraceSettings:
+    """Numerical settings of one trace.
+
+    Attributes:
+        num_rays: Rays to launch over all emitters.
+        max_depth: Maximum surface and detector hits per ray.
+        min_flux_fraction: Flux fraction below which roulette may start.
+        seed: Seed of the PCG32 streams.
+    """
+
+    num_rays: int
+    max_depth: int
+    min_flux_fraction: float
+    seed: int
+
+    def roulette_threshold(self, sampling: SamplingPolicy) -> float:
+        """Flux fraction below which rays play Russian roulette."""
+        return max(float(self.min_flux_fraction), float(sampling.rr_start_flux))
 
 
-def trace_scene_ir(
-    ir: SceneIR,
-    num_rays: int,
-    *,
-    variant: Variant,
-    max_depth: int = 16,
-    min_flux_fraction: float = 1e-6,
-    seed: int = 0,
-    launch_size: int = _MAX_LAUNCH_RAYS,
-) -> SimulationResult:
-    """Trace a lowered ``SceneIR`` using the Dr.Jit megakernel.
+@dataclass(frozen=True)
+class Launch:
+    """A contiguous block of rays from one emitter.
+
+    Attributes:
+        emitter: Emitter index.
+        first_ray: Identifier of the first ray.
+        num_rays: Rays in this block.
+        emitter_rays: Rays of this emitter over all blocks.
+    """
+
+    emitter: int
+    first_ray: int
+    num_rays: int
+    emitter_rays: int
+
+
+def plan_launches(rays_per_emitter: Sequence[int], size: int) -> Iterator[Launch]:
+    """Split every emitter's rays into blocks of at most ``size``.
 
     Args:
-        ir: Validated schema-v3/v4 ``SceneIR`` (no live scene objects accessed).
-        num_rays: Total rays to launch across all emitters.
-        variant: Concrete Dr.Jit target (``"cuda"`` or ``"llvm"``).
-        max_depth: Maximum surface/detector bounces per ray.
-        min_flux_fraction: Minimum Russian-roulette threshold fraction.
-        seed: Trace-level PCG32 RNG seed.
-        launch_size: Maximum rays per kernel launch (capped at ``2**24``).
+        rays_per_emitter: Ray budget of each emitter.
+        size: Largest block.
+
+    Yields:
+        Blocks in order of ray identifier.
+    """
+    first = 0
+    for emitter, total in enumerate(rays_per_emitter):
+        end = first + total
+        for start in range(first, end, size):
+            yield Launch(emitter, start, min(size, end - start), total)
+        first = end
+
+
+def _nearest_surface(
+    scene: DeviceScene, o: Any, d: Any, t_min: Any
+) -> tuple[Any, Any, Any]:
+    """Return ``(t, index, normal)`` of the first surface along each ray."""
+    mod = scene.mod
+    t, index = mod.Float(dr.inf), mod.Int32(-1)
+    normal = mod.Array3f(0.0, 0.0, 1.0)
+    for i, surface in enumerate(scene.surfaces):
+        t_i, normal_i = surface.intersect(o, d, t_min)
+        closer = t_i < t
+        t = dr.select(closer, t_i, t)
+        index = dr.select(closer, i, index)
+        normal = dr.select(closer, normal_i, normal)
+    return t, index, normal
+
+
+def _nearest_detector(
+    scene: DeviceScene, o: Any, d: Any, t_min: Any
+) -> tuple[Any, Any, tuple[Any, Any]]:
+    """Return ``(t, index, (px, py))`` of the first detector along each ray."""
+    mod = scene.mod
+    t, index = mod.Float(dr.inf), mod.Int32(-1)
+    px, py = mod.Float(0.0), mod.Float(0.0)
+    for i, sensor in enumerate(scene.sensors):
+        t_i, px_i, py_i = sensor.intersect(o, d, t_min)
+        closer = t_i < t
+        t = dr.select(closer, t_i, t)
+        index = dr.select(closer, i, index)
+        px, py = dr.select(closer, px_i, px), dr.select(closer, py_i, py)
+    return t, index, (px, py)
+
+
+def make_rng(settings: TraceSettings, scene: DeviceScene) -> KeyedRng:
+    """Create the random numbers of a trace, covering every reachable step."""
+    steps = max(settings.max_depth, GAUSSIAN_ATTEMPTS) + 1
+    return KeyedRng(settings.seed, steps, scene.mod)
+
+
+def trace_rays(
+    scene: DeviceScene,
+    launch: Launch,
+    settings: TraceSettings,
+    roulette_threshold: Any,
+    rng: KeyedRng,
+    recorder: Recorder,
+) -> tuple[Any, RayState]:
+    """Launch a block of rays and follow each until it ends.
+
+    Args:
+        scene: Scene on the device.
+        launch: Rays to trace.
+        settings: Trace settings.
+        roulette_threshold: Flux fraction below which roulette applies, on the
+            device.
+        rng: Random numbers from :func:`make_rng`.
+        recorder: Receives the hits.
 
     Returns:
-        ``SimulationResult`` with float64 ledger closure and diagnostics.
+        ``(ray_id, state)`` with the final state of every ray.
     """
-    mod = _get_backend_module(variant)
-    num_rays_total = int(num_rays)
-    chunk_cap = max(1, min(int(launch_size), _MAX_LAUNCH_RAYS))
-    scene_scale = _compute_scene_scale(ir)
-    has_bulk = _scene_has_bulk_absorption(ir)
+    mod = scene.mod
+    width = launch.num_rays
+    ray_id = dr.arange(mod.UInt32, width) + dr.opaque(mod.UInt32, launch.first_ray)
+    emitter = scene.emitters[launch.emitter]
+    origin, direction, wavelength = emitter.sample(rng, ray_id)
+    media = scene.media_at(wavelength)
+    # Per-ray stream keys do not change between bounces.
+    branch_stream = rng.stream(ray_id, int(EventSlot.FRESNEL_BRANCH))
+    roulette_stream = rng.stream(ray_id, int(EventSlot.RR))
+    max_depth = dr.opaque(mod.UInt32, settings.max_depth)
 
-    emitter_fluxes = [float(em.params.get("total_flux", 0.0)) for em in ir.emitters]
-    total_flux_in = float(sum(emitter_fluxes))
-    rays_per_emitter = (
-        distribute_ray_budget(num_rays_total, emitter_fluxes)
-        if ir.emitters and num_rays_total > 0
-        else []
+    def step(state: RayState) -> tuple[RayState]:
+        reach = dr.maximum(dr.max(dr.abs(dr.detach(state.o))), scene.scale)
+        t_min = _SELF_HIT_ULPS * dr.epsilon(mod.Float) * reach
+        t_surface, index, normal = _nearest_surface(scene, state.o, state.d, t_min)
+        t_detector, detector, position = _nearest_detector(
+            scene, state.o, state.d, t_min
+        )
+        t = dr.minimum(t_surface, t_detector)
+        state.finish(~dr.isfinite(t), RayStatus.ESCAPED)
+        active = state.active
+        at_detector = active & (t_detector < t_surface)
+        at_surface = active & ~at_detector
+        index = dr.select(at_surface, index, -1)
+
+        t = dr.select(active, t, 0.0)
+        if media.k is not None:
+            arriving = attenuate(state.flux, state.k, wavelength, t)
+            if state.bulk_loss is not None:
+                state.bulk_loss += mod.Float64(state.flux) - mod.Float64(arriving)
+            state.flux = arriving
+        state.o = state.o + t * state.d
+        state.bounce = dr.select(active, state.bounce + 1, state.bounce)
+
+        for i, sensor in enumerate(scene.sensors):
+            here = at_detector & (detector == i)
+            recorder.on_detector(state, i, sensor, position, here)
+            if sensor.absorb:
+                state.finish(here, RayStatus.DETECTED)
+
+        recorder.on_surface(index, at_surface)
+        state.finish(scene.interaction.absorbed(index), RayStatus.ABSORBED)
+        u = 0.0
+        if scene.interaction.is_random:
+            u = rng.uniform(branch_stream, state.bounce - 1)
+        scene.interaction.scatter(state, index, normal, wavelength, media, u)
+
+        state.finish(state.bounce >= max_depth, RayStatus.DEPTH_LIMIT)
+        _play_roulette(state, roulette_threshold, rng, roulette_stream)
+        return (state,)
+
+    def zeros(needed: bool, dtype: type) -> Any:
+        return dr.zeros(dtype, width) if needed else None
+
+    ledger = recorder.keeps_ledger
+    k_start = None
+    if media.k is not None:
+        inside = emitter.medium_id
+        k_start = dr.zeros(mod.Float, width)
+        k_start += 0.0 if inside is None else media.k[inside]
+    initial = RayState(
+        o=origin + dr.zeros(mod.Array3f, width),
+        d=direction + dr.zeros(mod.Array3f, width),
+        flux=dr.ones(mod.Float, width),
+        bounce=dr.zeros(mod.UInt32, width),
+        status=dr.zeros(mod.UInt32, width),
+        k=k_start,
+        coating_loss=zeros(ledger and scene.has_lossy_coatings, mod.Float64),
+        bulk_loss=zeros(ledger and scene.absorbs, mod.Float64),
+        loss=zeros(not ledger, mod.Float),
     )
-
-    det_flux_host = [
-        np.zeros(
-            int(s.params["num_pixels_x"]) * int(s.params["num_pixels_y"]),
-            dtype=np.float64,
-        )
-        for s in ir.sensors
-    ]
-    det_sq_host = [
-        np.zeros(
-            int(s.params["num_pixels_x"]) * int(s.params["num_pixels_y"]),
-            dtype=np.float64,
-        )
-        for s in ir.sensors
-    ]
-    det_hits_host = [0 for _ in ir.sensors]
-    prim_hit_any = np.zeros(len(ir.primitives), dtype=bool)
-
-    abs_flux = 0.0
-    coat_flux = 0.0
-    bulk_flux = 0.0
-    esc_flux = 0.0
-    depth_flux = 0.0
-    rr_flux = 0.0
-    abs_count = 0
-    esc_count = 0
-    depth_count = 0
-    rr_count = 0
-
-    dr.sync_thread()
-    t_start = time.perf_counter()
-
-    next_ray_id = 0
-    for em, em_rays in zip(ir.emitters, rays_per_emitter, strict=True):
-        if em_rays <= 0:
-            continue
-        em_flux_per_ray = float(em.params.get("total_flux", 0.0)) / float(em_rays)
-        remaining = em_rays
-        while remaining > 0:
-            n_launch = min(chunk_cap, remaining)
-            out = _trace_launch(
-                ir=ir,
-                emitter=em,
-                num_rays_launch=n_launch,
-                ray_id_offset=next_ray_id,
-                flux_per_ray=em_flux_per_ray,
-                max_depth=max_depth,
-                min_flux_fraction=min_flux_fraction,
-                seed=seed,
-                scene_scale=scene_scale,
-                has_bulk=has_bulk,
-                mod=mod,
-            )
-            for di in range(len(ir.sensors)):
-                det_flux_host[di] += out["flux_maps"][di]
-                det_sq_host[di] += out["sq_maps"][di]
-                det_hits_host[di] += out["hit_counts"][di]
-            if ir.primitives:
-                prim_hit_any |= out["prim_hits"][: len(ir.primitives)] > 0
-
-            abs_flux += out["abs_flux"]
-            coat_flux += out["coat_flux"]
-            bulk_flux += out["bulk_flux"]
-            esc_flux += out["esc_flux"]
-            depth_flux += out["depth_flux"]
-            rr_flux += out["rr_flux"]
-            abs_count += out["abs_count"]
-            esc_count += out["esc_count"]
-            depth_count += out["depth_count"]
-            rr_count += out["rr_count"]
-
-            next_ray_id += n_launch
-            remaining -= n_launch
-
-    dr.sync_thread()
-    elapsed = time.perf_counter() - t_start
-
-    detector_results: dict[str, object] = {}
-    total_flux_detected = 0.0
-    total_flux_tapped = 0.0
-    det_diags: list[DetectorDiagnostic] = []
-    for di, sensor in enumerate(ir.sensors):
-        name = sensor.name or f"detector_{di}"
-        imap = build_irradiance_map(
-            sensor,
-            det_flux_host[di],
-            det_sq_host[di],
-            det_hits_host[di],
-            num_rays_total,
-        )
-        detector_results[name] = imap
-        flux_here = float(imap.total_flux)
-        total_flux_detected += flux_here
-        if not sensor.absorb:
-            total_flux_tapped += flux_here
-
-        num_pixels = int(sensor.params["num_pixels_x"]) * int(
-            sensor.params["num_pixels_y"]
-        )
-        mean_hits = det_hits_host[di] / num_pixels if num_pixels > 0 else 0.0
-        undersampled = mean_hits < _UNDERSAMPLED_HITS_PER_PIXEL
-        rays_needed = (
-            int(num_rays_total * (_TARGET_HITS_PER_PIXEL / mean_hits))
-            if mean_hits > 0.0
-            else None
-        )
-        det_diags.append(
-            DetectorDiagnostic(
-                name=name,
-                num_rays_hit=det_hits_host[di],
-                num_pixels=num_pixels,
-                mean_hits_per_pixel=mean_hits,
-                undersampled=undersampled,
-                rays_needed_for_5pct=rays_needed,
-                median_relative_error=_median_rel_error(imap),
-            )
-        )
-
-    total_flux_lost = depth_flux + rr_flux
-    flux_err = (
-        abs(
-            total_flux_in
-            - (total_flux_detected - total_flux_tapped)
-            - abs_flux
-            - coat_flux
-            - bulk_flux
-            - esc_flux
-            - total_flux_lost
-        )
-        / total_flux_in
-        if total_flux_in > 0.0
-        else 0.0
+    (final,) = dr.while_loop(
+        state=(initial,),
+        cond=lambda state: state.active,
+        body=step,
+        max_iterations=settings.max_depth,
+        label="bounce",
     )
+    return ray_id, final
 
-    unreached = tuple(
-        (prim.name or f"component_{i}")
-        for i, prim in enumerate(ir.primitives)
-        if not prim_hit_any[i]
-    )
-    diagnostics = Diagnostics(
-        depth_truncated_flux_fraction=(
-            depth_flux / total_flux_in if total_flux_in > 0.0 else 0.0
-        ),
-        rr_killed_flux_fraction=(
-            rr_flux / total_flux_in if total_flux_in > 0.0 else 0.0
-        ),
-        coating_loss_flux_fraction=(
-            coat_flux / total_flux_in if total_flux_in > 0.0 else 0.0
-        ),
-        flux_conservation_error=flux_err,
-        unreached_geometry=unreached,
-        detectors=tuple(det_diags),
-        engine=f"drjit ({variant})",
-    )
 
-    return SimulationResult(
-        detectors=detector_results,
-        num_rays_total=num_rays_total,
-        num_rays_absorbed=abs_count,
-        num_rays_escaped=esc_count,
-        num_rays_flux_killed=rr_count,
-        num_rays_depth_killed=depth_count,
-        total_flux_in=total_flux_in,
-        total_flux_detected=total_flux_detected,
-        total_flux_tapped=total_flux_tapped,
-        total_flux_absorbed=abs_flux,
-        total_flux_coating=coat_flux,
-        total_flux_bulk_absorbed=bulk_flux,
-        total_flux_escaped=esc_flux,
-        total_flux_lost=total_flux_lost,
-        flux_conservation_error=flux_err,
-        trace_time_sec=elapsed,
-        diagnostics=diagnostics,
-    )
+def _play_roulette(state: RayState, threshold: Any, rng: KeyedRng, stream: Any) -> None:
+    """End weak rays at random and boost the survivors, without bias."""
+    weak = state.active & (state.flux < threshold) & (state.flux > 0.0)
+    survival = dr.clip(dr.detach(state.flux) / threshold, _MIN_SURVIVAL, 1.0)
+    killed = weak & (rng.uniform(stream, state.bounce) >= survival)
+    state.finish(killed, RayStatus.ROULETTE)
+    state.flux = dr.select(weak & ~killed, state.flux / survival, state.flux)
