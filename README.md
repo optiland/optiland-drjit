@@ -36,7 +36,7 @@ A tabulated BSDF is read from the file that the scene names, at the time of the 
 
 ## Gradients
 
-In Torch mode, detector images carry an autograd graph to these parameters: radius and conic constant, B-spline coefficients, source flux, the scatter fraction of a surface, and the `to_world` matrices of the scene IR. `NSQOptimizationProblem` works unchanged. Any other tensor that requires a gradient is an error, including material and coating data.
+In Torch mode, the images of irradiance detectors carry an autograd graph to these parameters: radius and conic constant, B-spline coefficients, source flux, the scatter fraction of a surface, and the `to_world` matrices of the scene IR. `NSQOptimizationProblem` works unchanged. Any other tensor that requires a gradient is an error, including material and coating data. Spectral and far-field results are NumPy arrays, as with the reference engines, and carry no gradient.
 
 Four limits to know about:
 

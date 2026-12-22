@@ -181,9 +181,11 @@ class SurfaceInteraction:
         reflected = dr.normalize(direction + 2.0 * cos_i * facing)
         if self._mirrors:
             self._reflect(state, index, reflected, wavelength, cos_i)
-            self._enter_lobes(
+            scattered, _ = self._enter_lobes(
                 state, index, self._mirrors, direction, facing, draws, clearance
             )
+            # Whatever its side: a mirror has no far medium.
+            state.mark_event(PathEvent.SCATTER_R, scattered)
         if self._refractive:
             incidence = (direction, facing, cos_i, to_back)
             reflect = self._refract(
@@ -193,6 +195,8 @@ class SurfaceInteraction:
             scattered, transmitted = self._enter_lobes(
                 state, index, self._refractive, state.d, facing, draws, clearance
             )
+            state.mark_event(PathEvent.SCATTER_R, scattered)
+            state.mark_event(PathEvent.SCATTER_T, transmitted)
             if media.k is not None:
                 # The lobe, not the Fresnel branch, decides the medium.
                 stays = dr.select(scattered, ~transmitted, reflect)

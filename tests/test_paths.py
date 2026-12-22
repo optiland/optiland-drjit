@@ -18,10 +18,14 @@ import torch
 from optiland.coordinate_system import CoordinateSystem
 from optiland.nonsequential import (
     CollimatedSourceConfig,
+    FarFieldDetectorConfig,
+    HarveyShackBSDF,
     IrradianceDetectorConfig,
+    LambertianBSDF,
     LensConfig,
     MirrorConfig,
     NSQScene,
+    SpectralDetectorConfig,
     Spectrum,
 )
 from optiland.nonsequential.backends.base import UnsupportedSceneError
@@ -686,3 +690,184 @@ def test_plan_is_none_without_paths_and_filters() -> None:
     ir = lower(_windows(), strict=False, tables=True)
     assert plan_paths(ir, False) is None
     assert plan_paths(ir, True).max_events == 8
+
+
+# ---------------------------------------------------------------------------
+# Scattering surfaces, spectral and far-field detectors
+# ---------------------------------------------------------------------------
+
+
+def _scattering_windows(detectors=None, *, mirror=False, **options) -> NSQScene:
+    """Windows of which the second front scatters to both sides."""
+    if mirror:
+        scene = _mirror_scene()
+        # Half of its light goes behind it, which still counts as SCATTER_R.
+        rough, bsdf = 3, LambertianBSDF(0.8, transmissive_fraction=0.5)
+    else:
+        scene = _windows(detectors, reflect_prob="fresnel", **options)
+        rough = 3
+        bsdf = HarveyShackBSDF(1.0, 0.1, 2.0, transmissive_fraction=0.6)
+    surface = scene.surfaces[rough]
+    surface.bsdf, surface.scatter_fraction = bsdf, 0.5
+    return scene
+
+
+@pytest.mark.parametrize("mirror", [False, True], ids=["window", "mirror"])
+def test_scatter_events_match_numpy(variant, mirror) -> None:
+    """A scatter replaces the Fresnel or mirror event of the same hit."""
+    scene = _scattering_windows(mirror=mirror)
+    kwargs = {"num_rays": 60_000, "seed": 5, "paths": 16}
+    want = scene.trace(backend=NumpyBackend(), **kwargs)
+    got = scene.trace(backend=DrJitBackend(variant), **kwargs)
+    rows = got.paths.rank("D", None)
+    _assert_same_table(want.paths.rank("D", None), rows)
+    _assert_same_ledger(want, got)
+    kinds = {code & 3 for row in rows if not row.overflow for code in row.signature}
+    assert int(EventType.SCATTER_R) in kinds
+    assert (int(EventType.SCATTER_T) in kinds) == (not mirror)
+
+
+def test_scattered_at_filters_match_ranking_and_numpy(variant) -> None:
+    detectors = {
+        "all": None,
+        "scattered": scattered_at(),
+        "there": scattered_at("W1.front"),
+        "elsewhere": scattered_at("W0"),
+        "clean": ~scattered_at(),
+    }
+    scene = _scattering_windows(detectors)
+    assert scene.surfaces[3].bsdf is not None
+    kwargs = {"num_rays": 60_000, "seed": 7, "paths": 16}
+    got = scene.trace(backend=DrJitBackend(variant), **kwargs)
+    want = scene.trace(backend=NumpyBackend(), **kwargs)
+    flux = {name: float(d.total_flux) for name, d in got.detectors.items()}
+    expected = sum(
+        row.flux
+        for row in got.paths.rank("all", None)
+        if not row.overflow and any(code & 3 in (1, 2) for code in row.signature)
+    )
+    assert flux["scattered"] == pytest.approx(expected, rel=1e-9)
+    assert flux["scattered"] > 0.05
+    # Not `==`: the order of atomic float64 adds varies on CUDA.
+    assert flux["there"] == pytest.approx(flux["scattered"], rel=1e-12)
+    assert flux["elsewhere"] == 0.0
+    assert flux["clean"] + flux["scattered"] == pytest.approx(flux["all"], rel=1e-12)
+    for name in detectors:
+        reference = float(want.detectors[name].total_flux)
+        assert flux[name] == pytest.approx(reference, abs=1e-3), name
+    _assert_same_ledger(want, got)
+
+
+def _add_spectral(scene, name, path_filter=None, size=80.0, z=60.0, **options) -> None:
+    config = SpectralDetectorConfig(
+        width=size,
+        height=size,
+        num_pixels_x=8,
+        num_pixels_y=8,
+        num_bins=3,
+        path_filter=path_filter,
+        **options,
+    )
+    scene.add_detector(name, CoordinateSystem(z=z), config)
+
+
+def _add_far_field(scene, name, path_filter=None, z=60.0, **options) -> None:
+    # An odd number of bins: the beam has phi = 0, which must not be a bin edge.
+    config = FarFieldDetectorConfig(
+        num_theta=9, num_phi=7, path_filter=path_filter, **options
+    )
+    scene.add_detector(name, CoordinateSystem(z=z), config)
+
+
+def _assert_same_images(want, got) -> None:
+    for name, reference in want.detectors.items():
+        image = got.detectors[name]
+        assert type(image) is type(reference)
+        tolerance = 5.0 * np.sqrt(reference.variance) + 1e-4
+        assert np.all(np.abs(reference.flux - image.flux) <= tolerance), name
+        flux = float(reference.total_flux)
+        assert float(image.total_flux) == pytest.approx(flux, abs=2e-3), name
+
+
+@pytest.mark.parametrize("add", [_add_spectral, _add_far_field])
+def test_filters_on_other_detector_kinds(variant, add) -> None:
+    """Two filtered detectors of one kind split the light of a third."""
+    scene = _scattering_windows({"behind": None}, z=90.0)
+    # On CUDA, the landing position on the first detector of a plane is rounded
+    # differently from the others. That moves bilinear weights by about 1e-7, so
+    # only a hard splat can show that the split is exact.
+    options = {"splat": "hard"} if add is _add_spectral else {}
+    add(scene, "all", **options)
+    add(scene, "scattered", scattered_at(), **options)
+    add(scene, "clean", ~scattered_at(), **options)
+    kwargs = {"num_rays": 60_000, "seed": 3, "paths": True}
+    want = scene.trace(backend=NumpyBackend(), **kwargs)
+    got = scene.trace(backend=DrJitBackend(variant), **kwargs)
+    images = {name: d.flux for name, d in got.detectors.items()}
+    assert images["scattered"].sum() > 0.05
+    np.testing.assert_allclose(
+        images["scattered"] + images["clean"], images["all"], atol=1e-12
+    )
+    _assert_same_images(want, got)
+    for name in ("all", "scattered"):
+        _assert_same_table(want.paths.rank(name, None), got.paths.rank(name, None))
+    _assert_same_ledger(want, got)
+    assert got.flux_conservation_error <= 1e-9
+
+
+def test_detector_kinds_share_a_plane_as_in_core(variant) -> None:
+    """Equal rectangles share a plane whatever their kind; a disk never joins."""
+    scene = _scattering_windows({"image": scattered_at()}, absorb=False)
+    _add_spectral(scene, "colors", absorb=False)
+    _add_spectral(scene, "smaller", size=40.0, absorb=False)
+    _add_far_field(scene, "angles")
+    _add_far_field(scene, "wide", ~scattered_at(), z=70.0, absorb=False)
+    _add_far_field(scene, "narrow", z=70.0)
+    scene.detectors[-1].geometry.aperture_radius = 50.0
+    kwargs = {"num_rays": 60_000, "seed": 3}
+    want = scene.trace(backend=NumpyBackend(), **kwargs)
+    got = scene.trace(backend=DrJitBackend(variant), **kwargs)
+    assert want.detectors["colors"].total_flux > 0.5
+    _assert_same_images(want, got)
+    _assert_same_ledger(want, got)
+
+
+def test_point_source_transmittance_of_a_scattering_scene(variant) -> None:
+    scene = _scattering_windows()
+    kwargs = {"num_rays": 60_000, "seed": 0}
+    angles = [0.0, 8.0]
+    want = point_source_transmittance(scene, angles, backend=NumpyBackend(), **kwargs)
+    got = point_source_transmittance(
+        scene, angles, backend=DrJitBackend(variant), **kwargs
+    )
+    assert np.all(got.scatter > 0.0)
+    for name in ("nominal", "ghost", "scatter"):
+        error = "nominal_error" if name == "nominal" else "stray_error"
+        sigma = np.hypot(getattr(want, error), getattr(got, error))
+        difference = np.abs(getattr(want, name) - getattr(got, name))
+        assert np.all(difference <= 4.0 * sigma), name
+
+
+def test_scatter_fraction_gradient_through_filters(variant, torch_grad) -> None:
+    """The replay filters scattered light, also next to a spectral detector."""
+    # Without this, the surfaces' own radii become leaves next to the fraction.
+    be.grad_mode.requires_grad = False
+
+    def gradients(backend) -> list[float]:
+        out = []
+        for name in ("scattered", "clean"):
+            detectors = {"scattered": scattered_at(), "clean": ~scattered_at()}
+            scene = _scattering_windows(detectors)
+            _add_spectral(scene, "colors")
+            fraction = torch.tensor(0.5, dtype=torch.float64, requires_grad=True)
+            scene.surfaces[3].scatter_fraction = fraction
+            image = scene.trace(40_000, seed=8, backend=backend).detectors[name]
+            image.data.sum().backward()
+            out.append(float(fraction.grad))
+        return out
+
+    scattered, clean = gradients(TorchBackend())
+    assert scattered > 0.1 and clean < -0.1
+    assert gradients(DrJitBackend(variant)) == pytest.approx(
+        [scattered, clean], rel=0.02
+    )

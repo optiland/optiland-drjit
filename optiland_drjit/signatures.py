@@ -103,11 +103,19 @@ class DetectorPlane:
 
 
 def _same_plane(a: SensorIR, b: SensorIR) -> bool:
-    """Whether two rectangular detectors have equal placement and extent."""
-    return np.array_equal(to_numpy(a.to_world), to_numpy(b.to_world)) and all(
-        to_float(a.params[side]) == to_float(b.params[side])
-        for side in ("width", "height")
-    )
+    """Whether two detectors have equal placement and extent.
+
+    The kind does not matter as such: an irradiance and a spectral detector can
+    share a plane. The disk of a far-field detector never equals a rectangle.
+    """
+
+    def extent(sensor: SensorIR) -> tuple[float | None, ...]:
+        names = ("width", "height", "aperture_radius")
+        values = (sensor.params.get(name) for name in names)
+        return tuple(None if v is None else to_float(v) for v in values)
+
+    same_place = np.array_equal(to_numpy(a.to_world), to_numpy(b.to_world))
+    return same_place and extent(a) == extent(b)
 
 
 def _group_planes(sensors: Sequence[SensorIR]) -> list[DetectorPlane]:
