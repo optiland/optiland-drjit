@@ -14,11 +14,15 @@ from optiland.coordinate_system import CoordinateSystem
 from optiland.materials import IdealMaterial
 from optiland.nonsequential import (
     CollimatedSourceConfig,
+    FarFieldDetectorConfig,
+    HarveyShackBSDF,
     IrradianceDetectorConfig,
+    LambertianBSDF,
     LensConfig,
     NSQMaterial,
     NSQScene,
     ReflectiveComponent,
+    SpectralDetectorConfig,
     Spectrum,
 )
 from optiland.nonsequential.backends.base import UnsupportedSceneError
@@ -183,6 +187,40 @@ def test_new_seed_and_geometry_reuse_the_kernels(variant: str) -> None:
     with dr.scoped_set_flag(dr.JitFlag.KernelHistory, True):
         dr.kernel_history_clear()
         step(6.5, seed=1)
+        kernels = dr.kernel_history([dr.KernelType.JIT])
+    assert kernels
+    assert all(kernel["cache_hit"] for kernel in kernels)
+
+
+def test_new_bsdf_and_detector_parameters_reuse_the_kernels(variant: str) -> None:
+    """Lobe, scatter fraction and bin parameters are kernel inputs as well."""
+
+    def step(value: float, seed: int) -> None:
+        scene = _lens_scene()
+        front, back = scene.surfaces[:2]
+        front.bsdf = LambertianBSDF(value, transmissive_fraction=0.5 * value)
+        back.bsdf = HarveyShackBSDF(1.0, 0.1 * value, 1.0 + value)
+        front.scatter_fraction = back.scatter_fraction = 0.9 * value
+        pose = CoordinateSystem(x=value, z=7.0, rx=0.1 * value)
+        config = FarFieldDetectorConfig(num_theta=9, num_phi=8)
+        scene.add_detector("F", pose, config)
+        config = SpectralDetectorConfig(
+            width=30.0 * value,
+            height=20.0,
+            num_pixels_x=4,
+            num_pixels_y=4,
+            wl_max=1.0 + value,
+            num_bins=5,
+        )
+        scene.add_detector("W", pose, config)
+        scene.trace(
+            num_rays=2_000, max_depth=4, seed=seed, backend=DrJitBackend(variant)
+        )
+
+    step(0.6, seed=0)
+    with dr.scoped_set_flag(dr.JitFlag.KernelHistory, True):
+        dr.kernel_history_clear()
+        step(0.7, seed=1)
         kernels = dr.kernel_history([dr.KernelType.JIT])
     assert kernels
     assert all(kernel["cache_hit"] for kernel in kernels)

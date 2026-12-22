@@ -10,6 +10,7 @@ import numpy as np
 from optiland.backend.utils import is_torch_tensor
 from optiland.nonsequential.backends.base import Unsupported
 
+from optiland_drjit.device import to_float
 from optiland_drjit.primitives import PRIMITIVES
 from optiland_drjit.primitives.analytic import is_flat
 
@@ -23,6 +24,10 @@ _GROUPS: tuple[NodeGroup, ...] = ("primitives", "emitters", "sensors")
 
 TO_WORLD = "to_world"
 TOTAL_FLUX = "total_flux"
+SCATTER_FRACTION = "scatter_fraction"
+
+# Core draws from a fraction clipped to this distance from 0 and 1.
+_FRACTION_MARGIN = 1e-6
 
 _TABULATED = (
     "Gradients w.r.t. tabulated material, coating and mirror parameters are "
@@ -37,7 +42,8 @@ class Parameter:
     Attributes:
         group: ``SceneIR`` field that holds the node.
         index: Index of the node in that field.
-        name: ``"to_world"``, or a key of the node's ``params``.
+        name: ``"to_world"``, ``"scatter_fraction"``, or a key of the node's
+            ``params``.
         tensor: The ``torch.Tensor``, attached to the caller's graph.
     """
 
@@ -75,6 +81,72 @@ def _differentiable_params(group: NodeGroup, node: Any) -> tuple[str, ...]:
     return (TOTAL_FLUX,) if group == "emitters" else ()
 
 
+def _scatters(node: Any) -> bool:
+    """Whether a surface uses its ``scatter_fraction``."""
+    return node.bsdf.kind != "none" and node.component_kind != "absorbing"
+
+
+def _supported_paths(group: NodeGroup, node: Any, path: str) -> set[str]:
+    """Paths of the tensors under ``node`` whose gradients are supported."""
+    supported = {
+        f"{path}.params.{name}" for name in _differentiable_params(group, node)
+    }
+    # Only irradiance images carry gradients, in core too.
+    if group != "sensors" or node.kind == "irradiance":
+        supported.add(f"{path}.{TO_WORLD}")
+    if group == "primitives" and _scatters(node):
+        supported.add(f"{path}.{SCATTER_FRACTION}")
+    return supported
+
+
+def _has_constant_lobe(prim: Any) -> bool:
+    """Whether scattered directions depend only on the placement of a surface.
+
+    That holds for a Lambertian lobe on a flat surface: it ignores the direction
+    of the incident ray, and the normal is the same everywhere.
+    """
+    flat = prim.kind in ("plane", "annulus") or (
+        prim.kind == "conic" and is_flat(prim.params["radius"])
+    )
+    return prim.bsdf.kind == "lambertian" and flat
+
+
+def _lobe_problems(ir: SceneIR) -> list[Unsupported]:
+    """Reject gradients that would be wrong because lobes are detached."""
+    # Flux and scatter fraction do not move rays, and detectors only receive them.
+    moving = [
+        p
+        for p in find_parameters(ir)
+        if p.name not in (TOTAL_FLUX, SCATTER_FRACTION) and p.group != "sensors"
+    ]
+    problems = []
+    for i, prim in enumerate(ir.primitives):
+        path = f"primitives[{i}]"
+        if not _scatters(prim):
+            continue
+        if needs_grad(prim.scatter_fraction):
+            value = to_float(prim.scatter_fraction)
+            if not _FRACTION_MARGIN < value < 1.0 - _FRACTION_MARGIN:
+                reason = "Only a fraction strictly between 0 and 1 has a gradient."
+                problems.append(Unsupported(f"{path}.{SCATTER_FRACTION}", reason))
+        if prim.bsdf.kind == "specular":
+            continue
+        if _has_constant_lobe(prim):
+            conflicts = [p for p in moving if (p.group, p.index) == ("primitives", i)]
+        else:
+            conflicts = moving
+        if conflicts:
+            names = ", ".join(f"{p.group}[{p.index}].{p.name}" for p in conflicts)
+            reason = (
+                f"Sampled {prim.bsdf.kind} directions are detached, so the gradient "
+                f"with respect to {names} would be wrong. Shape and placement "
+                "gradients need a specular BSDF, or a Lambertian one on a flat "
+                "surface that is not itself differentiated."
+            )
+            problems.append(Unsupported(f"{path}.bsdf", reason))
+    return problems
+
+
 def _has_no_effect(node: Any, name: str) -> bool:
     """Whether a base-conic param acts on a flat base, so its gradient is zero."""
     return name in ("radius", "conic") and is_flat(node.params["radius"])
@@ -96,6 +168,10 @@ def find_parameters(ir: SceneIR) -> list[Parameter]:
     found = []
     for group in _GROUPS:
         for i, node in enumerate(getattr(ir, group)):
+            if group == "primitives" and _scatters(node):
+                tensor = node.scatter_fraction
+                if needs_grad(tensor):
+                    found.append(Parameter(group, i, SCATTER_FRACTION, tensor))
             if needs_grad(node.to_world):
                 found.append(Parameter(group, i, TO_WORLD, node.to_world))
             for name in _differentiable_params(group, node):
@@ -124,9 +200,7 @@ def find_unsupported_gradients(ir: SceneIR) -> list[Unsupported]:
     for group in _GROUPS:
         for i, node in enumerate(getattr(ir, group)):
             path = f"{group}[{i}]"
-            supported = {f"{path}.{TO_WORLD}"} | {
-                f"{path}.params.{name}" for name in _differentiable_params(group, node)
-            }
+            supported = _supported_paths(group, node, path)
             leaves = [p for p in _grad_leaves(node, path) if p not in supported]
             tables = ("coating_front", "coating_back", "mirror_reflectance")
             tabulated = [
@@ -141,7 +215,7 @@ def find_unsupported_gradients(ir: SceneIR) -> list[Unsupported]:
                 for p in leaves
                 if p not in tabulated
             )
-    return problems
+    return problems + _lobe_problems(ir)
 
 
 def substitute(
@@ -162,8 +236,8 @@ def substitute(
     for parameter, array in zip(parameters, arrays, strict=True):
         siblings = nodes[parameter.group]
         node = siblings[parameter.index]
-        if parameter.name == TO_WORLD:
-            node = dataclasses.replace(node, to_world=array)
+        if parameter.name in (TO_WORLD, SCATTER_FRACTION):
+            node = dataclasses.replace(node, **{parameter.name: array})
         else:
             params = {**node.params, parameter.name: array}
             shape = np.shape(parameter.tensor)

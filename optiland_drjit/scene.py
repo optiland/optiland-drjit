@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from optiland_drjit.detectors import IrradianceSensor
+from optiland_drjit.detectors import SENSORS, make_sensor
 from optiland_drjit.device import kernel_scalar, to_numpy
 from optiland_drjit.interactions import MediaSamples, Surface, SurfaceInteraction
 from optiland_drjit.primitives import PRIMITIVES
@@ -42,7 +42,7 @@ def coordinate_scale(ir: SceneIR) -> float:
         for prim in ir.primitives:
             yield prim.to_world, PRIMITIVES[prim.kind].extent(prim.params)
         for sensor in ir.sensors:
-            yield sensor.to_world, IrradianceSensor.extent(sensor.params)
+            yield sensor.to_world, SENSORS[sensor.kind].extent(sensor.params)
 
     return max(
         1.0,
@@ -71,7 +71,7 @@ class DeviceScene:
         self.mod = mod
         self.scale = kernel_scalar(scale, mod)
         self.surfaces = [Surface(prim, mod) for prim in ir.primitives]
-        self.sensors = [IrradianceSensor(sensor, mod) for sensor in ir.sensors]
+        self.sensors = [make_sensor(sensor, ir.emitters, mod) for sensor in ir.sensors]
         self.paths = None if plan is None else SignatureTracker(plan, mod)
         self.planes = (
             [DetectorPlane((i,), s.absorb) for i, s in enumerate(self.sensors)]
@@ -80,7 +80,10 @@ class DeviceScene:
         )
         self.emitters = [EMITTERS[e.kind](e, mod) for e in ir.emitters]
         self.interaction = SurfaceInteraction(self.surfaces, ir.sampling, mod)
-        self.has_lossy_coatings = any(s.lossy for s in self.surfaces)
+        self.has_lossy_coatings = any(
+            s.lossy or (s.lobe is not None and not s.lobe.lossless)
+            for s in self.surfaces
+        )
         self.absorbs = any(
             m.k_table is not None and bool(np.any(m.k_table.values > 0.0))
             for m in ir.media

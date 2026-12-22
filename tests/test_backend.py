@@ -101,9 +101,13 @@ def test_unsupported_lists_all_violations_strictly() -> None:
     ir = lower(scene, strict=False, tables=True)
 
     # Inject multiple unsupported features simultaneously.
-    bad_prim = dataclasses.replace(ir.primitives[0], kind="mesh")
+    bad_prim = dataclasses.replace(
+        ir.primitives[0],
+        kind="mesh",
+        bsdf=BsdfIR(kind="fluorescent"),  # type: ignore[arg-type]
+    )
     bad_emitter = dataclasses.replace(ir.emitters[0], kind="ray_file")  # type: ignore[arg-type]
-    bad_sensor = dataclasses.replace(ir.sensors[0], kind="far_field")  # type: ignore[arg-type]
+    bad_sensor = dataclasses.replace(ir.sensors[0], kind="ray_database")  # type: ignore[arg-type]
     bad_ir = dataclasses.replace(
         ir,
         primitives=(bad_prim, ir.primitives[0]),
@@ -229,18 +233,9 @@ def test_unsupported_missing_tables_rejected() -> None:
 def test_named_strict_raises_and_auto_falls_back() -> None:
     """Named 'drjit' raises UnsupportedSceneError; 'auto' falls back to numpy."""
     scene = _simple_scene()
-    scene.add_component(
-        "M",
-        ReflectiveComponent(
-            CoordinateSystem(z=2.0),
-            PlaneGeometry(),
-            reflectance=0.9,
-            bsdf=LambertianBSDF(reflectance_value=0.8),
-            scatter_fraction=0.5,
-        ),
-    )
+    scene.sampling_policy = SamplingPolicy(split_depth=1)
 
-    with pytest.raises(UnsupportedSceneError, match="bsdf"):
+    with pytest.raises(UnsupportedSceneError, match="split_depth"):
         scene.trace(num_rays=100, seed=0, backend="drjit")
 
     res = scene.trace(num_rays=100, seed=0, backend="auto")
@@ -273,11 +268,11 @@ def test_scene_is_lowered_once_per_trace(backend: str) -> None:
 
 
 def test_unsupported_bsdf_and_prim_direct() -> None:
-    """Direct BsdfIR check reports unsupported scatter model."""
+    """Direct BsdfIR check reports a scatter model that cannot be sampled."""
     ir = lower(_simple_scene(), strict=False, tables=True)
     prim = dataclasses.replace(
         ir.primitives[0] if ir.primitives else _make_dummy_prim(),
-        bsdf=BsdfIR(kind="harvey_shack", params={"b0": 1.0, "l0": 0.1, "s": -1.5}),
+        bsdf=BsdfIR(kind="harvey_shack", params={"b0": 1.0, "l0": 0.0, "s": 2.0}),
     )
     bad_ir = dataclasses.replace(ir, primitives=(prim,))
     problems = DrJitBackend("llvm").unsupported(bad_ir, requires_grad=False)

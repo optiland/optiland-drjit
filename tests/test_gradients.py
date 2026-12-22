@@ -391,6 +391,27 @@ def test_source_flux_gradient_vs_torch_llvm(source_kind: str) -> None:
     _run_compare_gradients("llvm", spec)
 
 
+def _run_scatter_conformance(variant: str) -> None:
+    """Both scatter_fraction scenes of the conformance kit."""
+    specs = [s for s in conformance_scenes() if s.name.startswith("gradient_scatter")]
+    assert len(specs) == 2
+    for spec in specs:
+        _run_compare_gradients(variant, spec)
+
+
+def test_scatter_fraction_conformance_llvm() -> None:
+    """scatter_fraction gradients pass the conformance kit on LLVM."""
+    _require_llvm()
+    _run_scatter_conformance("llvm")
+
+
+@pytest.mark.gpu
+def test_scatter_fraction_conformance_cuda() -> None:
+    """scatter_fraction gradients pass the conformance kit on CUDA."""
+    _require_cuda()
+    _run_scatter_conformance("cuda")
+
+
 def _check_bspline_grid_vs_crn_fd(variant: str) -> None:
     """Verify full 2D bspline_sag coefficient grid gradient against CRN FD."""
     with _torch_cpu_f64():

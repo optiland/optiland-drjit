@@ -31,7 +31,7 @@ if TYPE_CHECKING:
 
     from optiland.nonsequential.ir.scene_ir import SceneIR
 
-    from optiland_drjit.detectors import IrradianceSensor
+    from optiland_drjit.detectors import DetectorHit, Sensor
 
 # Bounds the rounding error of the float32 sums of squares (spec section 6.3).
 _MAX_LAUNCH = 1 << 24
@@ -56,7 +56,7 @@ class _ImageRecorder(Recorder):
 
     def __init__(
         self,
-        sensors: Sequence[IrradianceSensor],
+        sensors: Sequence[Sensor],
         num_surfaces: int,
         mod: ModuleType,
         log: HitLog | None = None,
@@ -75,13 +75,12 @@ class _ImageRecorder(Recorder):
         self,
         state: RayState,
         index: int,
-        sensor: IrradianceSensor,
-        position: tuple[Any, Any],
+        sensor: Sensor,
+        hit: DetectorHit,
         mask: Any,
     ) -> None:
         """Splat the hits into the detector's image."""
-        px, py = position
-        sensor.splat(self.flux[index], self.square[index], px, py, state.flux, mask)
+        sensor.splat(self.flux[index], self.square[index], hit, state.flux, mask)
         lane = dr.arange(self._mod.UInt32, dr.width(state.flux)) % _SPREAD
         dr.scatter_add(self.hits[index], self._mod.UInt32(1), lane, mask)
         if self.log is not None:

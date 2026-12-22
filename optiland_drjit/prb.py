@@ -52,7 +52,7 @@ if TYPE_CHECKING:
     from optiland.nonsequential.ir.scene_ir import SceneIR
     from optiland.nonsequential.tracer import SimulationResult
 
-    from optiland_drjit.detectors import IrradianceSensor
+    from optiland_drjit.detectors import DetectorHit, Sensor
 
 # Rays per replay kernel. Larger blocks gain no speed; smaller ones add launches.
 _REPLAY_BLOCK: dict[Variant, int] = {"cuda": 1 << 22, "llvm": 1 << 19}
@@ -71,14 +71,14 @@ class _AdjointRecorder(Recorder):
         self,
         state: RayState,
         index: int,
-        sensor: IrradianceSensor,
-        position: tuple[Any, Any],
+        sensor: Sensor,
+        hit: DetectorHit,
         mask: Any,
     ) -> None:
         """Add the hits' contribution to the per-ray loss."""
         image = self._images[index]
         if image is not None:
-            state.loss += sensor.splat_adjoint(image, *position, state.flux, mask)
+            state.loss += sensor.splat_adjoint(image, hit, state.flux, mask)
 
 
 @dataclass

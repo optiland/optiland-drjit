@@ -15,7 +15,7 @@ from optiland.nonsequential.backends.base import (
 from optiland.nonsequential.backends.registry import ir_requires_grad
 from optiland.nonsequential.ir.lower import lower
 
-from optiland_drjit.device import Variant, VariantRequest, resolve_variant
+from optiland_drjit.device import Variant, VariantRequest, resolve_variant, to_float
 from optiland_drjit.forward import trace_forward
 from optiland_drjit.kernel import TraceSettings
 from optiland_drjit.parameters import find_unsupported_gradients
@@ -35,6 +35,32 @@ def _name_sensors(ir: SceneIR, scene: NSQScene) -> SceneIR:
         for sensor, name in zip(ir.sensors, get_detector_names(scene), strict=True)
     )
     return dataclasses.replace(ir, sensors=sensors)
+
+
+def _complete_far_field(ir: SceneIR, scene: NSQScene) -> tuple[SceneIR, list]:
+    """Add what the IR of a far-field detector lacks, from the live detector.
+
+    Without it, a detector with another angular range or aperture than the
+    default would be traced with wrong bins.
+
+    Returns:
+        ``(ir, problems)``, with one problem per detector that does not tell.
+    """
+    sensors, problems = list(ir.sensors), []
+    for i, (sensor, detector) in enumerate(
+        zip(ir.sensors, scene.detectors, strict=True)
+    ):
+        if sensor.kind != "far_field":
+            continue
+        edges = getattr(detector, "_theta_edges", None)
+        radius = getattr(detector.geometry, "aperture_radius", None)
+        if edges is None or radius is None:
+            reason = "Cannot read the angular range and aperture of this detector."
+            problems.append(Unsupported(f"sensors[{i}]", reason))
+            continue
+        live = {"theta_max_deg": float(edges[-1]), "aperture_radius": to_float(radius)}
+        sensors[i] = dataclasses.replace(sensor, params={**sensor.params, **live})
+    return dataclasses.replace(ir, sensors=tuple(sensors)), problems
 
 
 def trace_scene_ir(
@@ -61,9 +87,9 @@ class DrJitBackend(TracerBackend):
     """Dr.Jit CPU (LLVM) and GPU (CUDA) non-sequential ray-tracing backend.
 
     The backend traces a scene completely or refuses it before launching a ray
-    (D-26). Conic and B-spline shape parameters, placement and source flux are
-    differentiable when given as Torch tensors; material and coating parameters
-    are not (D-13).
+    (D-26). Conic and B-spline shape parameters, placement, source flux and
+    scatter fractions are differentiable when given as Torch tensors; material
+    and coating parameters are not (D-13).
     """
 
     supported_ir_versions: tuple[int, int] = (3, 5)
@@ -104,7 +130,9 @@ class DrJitBackend(TracerBackend):
         """List everything that prevents this backend from tracing a scene.
 
         A missing Dr.Jit target counts, so ``backend="auto"`` falls back to the
-        reference engine on a host with neither CUDA nor LLVM.
+        reference engine on a host with neither CUDA nor LLVM. The angular range
+        and aperture of a far-field detector are not in the IR, so only
+        :meth:`trace` can check them.
 
         Args:
             ir: Lowered scene.
@@ -169,8 +197,8 @@ class DrJitBackend(TracerBackend):
         if ir is None:
             ir = lower(scene, strict=False, tables=True)
         ir = _name_sensors(ir, scene)
+        ir, problems = _complete_far_field(ir, scene)
         low, high = self.supported_ir_versions
-        problems = []
         if not low <= ir.schema_version <= high:
             reason = (
                 f"IR version {ir.schema_version} is outside the supported range "

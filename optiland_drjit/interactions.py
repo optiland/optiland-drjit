@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any
 
 import drjit as dr
 
+from optiland_drjit.bsdf import LOBES
 from optiland_drjit.device import kernel_scalar
 from optiland_drjit.primitives import PRIMITIVES
 from optiland_drjit.signatures import PathEvent
@@ -23,6 +24,7 @@ if TYPE_CHECKING:
 
     from optiland.nonsequential.ir.scene_ir import PrimitiveIR, SamplingPolicy
 
+    from optiland_drjit.bsdf import LobeDraws
     from optiland_drjit.kernel import RayState
 
 COMPONENT_KINDS = frozenset({"absorbing", "reflective", "refractive"})
@@ -66,6 +68,10 @@ class Surface:
             for table in (prim.coating_front, prim.coating_back)
         ]
         self.mirror = MirrorLookup(prim.mirror_reflectance, mod)
+        self.lobe = None
+        if self.kind != "absorbing" and prim.bsdf.kind != "none":
+            self.lobe = LOBES[prim.bsdf.kind](prim.bsdf.params, mod)
+            self.scatter_fraction = kernel_scalar(prim.scatter_fraction, mod)
 
     @property
     def lossy(self) -> bool:
@@ -131,6 +137,7 @@ class SurfaceInteraction:
         self._mirrors = of_kind("reflective")
         self._refractive = of_kind("refractive")
         self.is_random = bool(self._refractive)
+        self.has_lobes = any(s.lobe for _, s in self._mirrors + self._refractive)
 
     def _any_of(self, group: list[tuple[int, Surface]], index: Any) -> Any:
         """Mask of rays whose surface is in ``group``."""
@@ -151,8 +158,10 @@ class SurfaceInteraction:
         wavelength: Any,
         media: MediaSamples,
         u: Any,
+        draws: LobeDraws | None,
+        clearance: Any,
     ) -> None:
-        """Reflect or refract rays in place.
+        """Reflect, refract or scatter rays in place.
 
         Args:
             state: Ray state; direction, flux, medium and coating loss change.
@@ -161,6 +170,8 @@ class SurfaceInteraction:
             wavelength: Wavelength of each ray [um].
             media: Optical constants of the scene's media.
             u: Uniform draw that selects the reflected or refracted branch.
+            draws: Uniform draws for the BSDF lobes; None in a scene without.
+            clearance: Distance [mm] by which scattered rays leave the surface.
         """
         direction = state.d
         cos_signed = dr.dot(direction, normal)
@@ -170,9 +181,85 @@ class SurfaceInteraction:
         reflected = dr.normalize(direction + 2.0 * cos_i * facing)
         if self._mirrors:
             self._reflect(state, index, reflected, wavelength, cos_i)
+            self._enter_lobes(
+                state, index, self._mirrors, direction, facing, draws, clearance
+            )
         if self._refractive:
             incidence = (direction, facing, cos_i, to_back)
-            self._refract(state, index, incidence, reflected, wavelength, media, u)
+            reflect = self._refract(
+                state, index, incidence, reflected, wavelength, media, u
+            )
+            # As in core, a lobe gets the direction after the Fresnel branch.
+            scattered, transmitted = self._enter_lobes(
+                state, index, self._refractive, state.d, facing, draws, clearance
+            )
+            if media.k is not None:
+                # The lobe, not the Fresnel branch, decides the medium.
+                stays = dr.select(scattered, ~transmitted, reflect)
+                self._change_medium(state, index, to_back ^ stays, media)
+
+    def _enter_lobes(
+        self,
+        state: RayState,
+        index: Any,
+        group: list[tuple[int, Surface]],
+        incident: Any,
+        normal: Any,
+        draws: LobeDraws | None,
+        clearance: Any,
+    ) -> tuple[Any, Any]:
+        """Scatter a random ``scatter_fraction`` of the rays in place.
+
+        The branch is drawn from the detached fraction, so its weight is
+        exactly 1 but carries the derivative with respect to the fraction.
+
+        Returns:
+            ``(scattered, transmitted)``: the rays that entered a lobe, and
+            those of them that left on the far side.
+        """
+        mod = self._mod
+        scattered, transmitted = mod.Bool(False), mod.Bool(False)
+        for i, surface in group:
+            if surface.lobe is None:
+                continue
+            hit = index == i
+            fraction = surface.scatter_fraction
+            probability = dr.detach(fraction)
+            enters = hit & (draws.branch < probability)
+            if dr.grad_enabled(fraction):
+                gate = dr.select(
+                    enters,
+                    fraction / probability,
+                    (1.0 - fraction) / (1.0 - probability),
+                )
+                gate = dr.replace_grad(mod.Float(1.0), gate)
+                state.flux = dr.select(hit, state.flux * gate, state.flux)
+
+            sample = surface.lobe.sample(incident, normal, draws)
+            state.d = dr.select(enters, sample.direction, state.d)
+            if not surface.lobe.lossless:
+                kept = state.flux * sample.weight
+                lost = mod.Float64(state.flux) - mod.Float64(kept)
+                state.lose_to_coating(lost, enters)
+                state.flux = dr.select(enters, kept, state.flux)
+            # A grazing ray would hit its own surface again: the rounding error
+            # of its origin is too large compared with its angle.
+            axis = dr.detach(normal)
+            side = dr.copysign(clearance, dr.dot(dr.detach(sample.direction), axis))
+            state.o = dr.select(enters, state.o + side * axis, state.o)
+            scattered |= enters
+            transmitted |= enters & sample.transmitted
+        return scattered, transmitted
+
+    def _change_medium(
+        self, state: RayState, index: Any, to_back: Any, media: MediaSamples
+    ) -> None:
+        """Set the medium behind (``to_back``) or in front of each interface."""
+        for i, surface in self._refractive:
+            k = dr.select(
+                to_back, media.k[surface.back_medium], media.k[surface.front_medium]
+            )
+            state.k = dr.select(index == i, k, state.k)
 
     def _reflect(
         self, state: RayState, index: Any, reflected: Any, wavelength: Any, cos_i: Any
@@ -226,27 +313,26 @@ class SurfaceInteraction:
         wavelength: Any,
         media: MediaSamples,
         u: Any,
-    ) -> None:
+    ) -> Any:
         """Split rays at dielectric interfaces by sampling one branch.
 
         The branch is drawn from a detached probability ``p``, and the flux is
         weighted by the attached ``R / p`` or ``T / (1 - p)``. The derivative
         of that weight is how the Fresnel terms reach the gradient, even when
         ``p = R`` makes its value exactly 1.
+
+        Returns:
+            Mask of the rays that took the reflected branch.
         """
         mod = self._mod
         direction, facing, cos_i, to_back = incidence
         hit = mod.Bool(False)
         n_front, n_back = mod.Float(1.0), mod.Float(1.0)
-        k_front, k_back = mod.Float(0.0), mod.Float(0.0)
         for i, surface in self._refractive:
             here = index == i
             hit |= here
             n_front = dr.select(here, media.n[surface.front_medium], n_front)
             n_back = dr.select(here, media.n[surface.back_medium], n_back)
-            if media.k is not None:
-                k_front = dr.select(here, media.k[surface.front_medium], k_front)
-                k_back = dr.select(here, media.k[surface.back_medium], k_back)
 
         n1 = dr.select(to_back, n_front, n_back)
         n2 = dr.select(to_back, n_back, n_front)
@@ -280,7 +366,4 @@ class SurfaceInteraction:
         refracted = dr.normalize(ratio * direction + (ratio * cos_i - cos_t) * facing)
         state.d = dr.select(hit, dr.select(reflect, reflected, refracted), state.d)
         state.flux = dr.select(hit, state.flux * weight, state.flux)
-        if media.k is not None:
-            crosses_to_back = to_back ^ reflect
-            k_next = dr.select(crosses_to_back, k_back, k_front)
-            state.k = dr.select(hit, k_next, state.k)
+        return reflect

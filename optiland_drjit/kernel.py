@@ -8,13 +8,15 @@ replay reads a gradient image. Both therefore follow identical paths.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import IntEnum
 from typing import TYPE_CHECKING, Any
 
 import drjit as dr
 from optiland.nonsequential.rng import EventSlot
 
+from optiland_drjit.bsdf import LobeStreams
+from optiland_drjit.detectors import DetectorHit
 from optiland_drjit.interactions import attenuate
 from optiland_drjit.rng import KeyedRng
 from optiland_drjit.sources import GAUSSIAN_ATTEMPTS
@@ -24,7 +26,7 @@ if TYPE_CHECKING:
 
     from optiland.nonsequential.ir.scene_ir import SamplingPolicy
 
-    from optiland_drjit.detectors import IrradianceSensor
+    from optiland_drjit.detectors import Sensor
     from optiland_drjit.scene import DeviceScene
     from optiland_drjit.signatures import DetectorPlane, PathEvent
 
@@ -113,8 +115,8 @@ class Recorder(ABC):
         self,
         state: RayState,
         index: int,
-        sensor: IrradianceSensor,
-        position: tuple[Any, Any],
+        sensor: Sensor,
+        hit: DetectorHit,
         mask: Any,
     ) -> None:
         """Handle rays in ``mask`` that detector ``index`` records.
@@ -123,7 +125,7 @@ class Recorder(ABC):
             state: Ray state on arrival; may be updated in place.
             index: Detector index.
             sensor: The detector.
-            position: Hit position ``(px, py)`` in pixels.
+            hit: Where and how the rays arrive.
             mask: Rays that hit it and pass its path filter.
         """
 
@@ -262,6 +264,7 @@ def trace_rays(
     # Per-ray stream keys do not change between bounces.
     branch_stream = rng.stream(ray_id, int(EventSlot.FRESNEL_BRANCH))
     roulette_stream = rng.stream(ray_id, int(EventSlot.RR))
+    lobes = LobeStreams(rng, ray_id) if scene.interaction.has_lobes else None
     max_depth = dr.opaque(mod.UInt32, settings.max_depth)
 
     def step(state: RayState) -> tuple[RayState]:
@@ -288,9 +291,10 @@ def trace_rays(
         state.o = state.o + t * state.d
         state.bounce = dr.select(active, state.bounce + 1, state.bounce)
 
+        hit = DetectorHit(*position, state.d, wavelength)
         for plane in scene.planes:
             here = at_detector & (detector == plane.members[0])
-            _read_plane(scene, plane, segment, state, position, here, recorder)
+            _read_plane(scene, plane, segment, state, hit, here, recorder)
         recorder.after_detectors(state)
 
         recorder.on_surface(index, at_surface)
@@ -298,9 +302,12 @@ def trace_rays(
         u = 0.0
         if scene.interaction.is_random:
             u = rng.uniform(branch_stream, state.bounce - 1)
+        draws = None if lobes is None else lobes.draw(state.bounce - 1)
         if state.path is not None:
             scene.paths.begin_interaction(state.path)
-        scene.interaction.scatter(state, index, normal, wavelength, media, u)
+        scene.interaction.scatter(
+            state, index, normal, wavelength, media, u, draws, t_min
+        )
         if state.path is not None:
             scene.paths.commit(state.path, index)
 
@@ -344,7 +351,7 @@ def _read_plane(
     plane: DetectorPlane,
     segment: tuple[Any, Any, Any],
     state: RayState,
-    position: tuple[Any, Any],
+    hit: DetectorHit,
     here: Any,
     recorder: Recorder,
 ) -> None:
@@ -355,7 +362,7 @@ def _read_plane(
         plane: Detectors that share the plane.
         segment: Arguments ``(o, d, t_min)`` of the intersection just found.
         state: Ray state on arrival; rays that end here are finished.
-        position: Hit position in pixels of the plane's first detector.
+        hit: How they arrive, with the position on the plane's first detector.
         here: Rays that arrived.
         recorder: Receives the hits.
     """
@@ -365,10 +372,10 @@ def _read_plane(
         if i != plane.members[0]:
             # Its pixels, and in a replay its derivatives, are its own.
             _, px, py = sensor.intersect(*segment)
-            position = (px, py)
+            hit = replace(hit, px=px, py=py)
         accepted = None if scene.paths is None else scene.paths.accepts(i, state.path)
         mask = here if accepted is None else here & accepted
-        recorder.on_detector(state, i, sensor, position, mask)
+        recorder.on_detector(state, i, sensor, hit, mask)
         read |= mask
         unfiltered |= accepted is None
     if plane.absorb:

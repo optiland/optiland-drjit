@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+import math
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import numpy as np
 import optiland.backend as be
 from optiland.nonsequential.diagnostics import DetectorDiagnostic, Diagnostics
+from optiland.nonsequential.results.far_field_pattern import FarFieldPattern
 from optiland.nonsequential.results.irradiance_map import IrradianceMap
+from optiland.nonsequential.results.spectral_result import SpectralResult
 from optiland.nonsequential.tracer import SimulationResult
 
 from optiland_drjit.device import Variant, to_float
@@ -21,8 +24,30 @@ if TYPE_CHECKING:
 
     from optiland_drjit.forward import ForwardTally
 
+    DetectorResult = IrradianceMap | SpectralResult | FarFieldPattern
+
 _UNDERSAMPLED_HITS_PER_PIXEL = 10.0
 _TARGET_HITS_PER_PIXEL = 400.0  # 1 / 0.05**2: a 5 % relative error per pixel
+
+
+class _PlaneCoordinates(NamedTuple):
+    """Pixel centres [mm] and pixel area [mm^2] of a rectangular detector."""
+
+    x: np.ndarray
+    y: np.ndarray
+    pixel_area: float
+
+
+def _plane_coordinates(sensor: SensorIR) -> _PlaneCoordinates:
+    nx = int(sensor.params["num_pixels_x"])
+    ny = int(sensor.params["num_pixels_y"])
+    width = to_float(sensor.params["width"])
+    height = to_float(sensor.params["height"])
+    return _PlaneCoordinates(
+        x=((np.arange(nx) + 0.5) / nx - 0.5) * width,
+        y=((np.arange(ny) + 0.5) / ny - 0.5) * height,
+        pixel_area=(width / nx) * (height / ny),
+    )
 
 
 def _default_images(tally: ForwardTally) -> Sequence[Any]:
@@ -36,32 +61,82 @@ def _default_images(tally: ForwardTally) -> Sequence[Any]:
     return [be.to_tensor(flux) for flux in tally.flux]
 
 
-def _irradiance_map(
-    sensor: SensorIR, tally: ForwardTally, index: int, num_rays: int, data: Any
-) -> IrradianceMap:
-    """Build the image of one detector; ``data`` may carry an autograd graph."""
-    nx = int(sensor.params["num_pixels_x"])
-    ny = int(sensor.params["num_pixels_y"])
-    width = to_float(sensor.params["width"])
-    height = to_float(sensor.params["height"])
-    pixel_area = (width / nx) * (height / ny)
-    return IrradianceMap(
-        irradiance=tally.flux[index].reshape(ny, nx) / pixel_area,
-        x_coords=((np.arange(nx) + 0.5) / nx - 0.5) * width,
-        y_coords=((np.arange(ny) + 0.5) / ny - 0.5) * height,
-        total_flux=data.sum(),
+def _spectral_result(
+    sensor: SensorIR, tally: ForwardTally, index: int, num_rays: int, _data: Any
+) -> SpectralResult:
+    """Build the image stack of one spectral detector, detached as in core."""
+    plane = _plane_coordinates(sensor)
+    edges = np.asarray(sensor.params["wavelength_bins"], dtype=np.float64)
+    shape = (plane.y.size, plane.x.size, edges.size - 1)
+    flux = tally.flux[index].reshape(shape)
+    return SpectralResult(
+        irradiance=flux / plane.pixel_area,
+        x_coords=plane.x,
+        y_coords=plane.y,
+        wavelengths=0.5 * (edges[:-1] + edges[1:]),
+        total_flux=flux.sum(),
         num_rays_hit=tally.hits[index],
-        data=data,
-        flux_sq=tally.square[index].reshape(ny, nx),
+        flux=flux,
+        flux_sq=tally.square[index].reshape(shape),
         num_rays_launched=num_rays,
     )
 
 
+def _far_field_pattern(
+    sensor: SensorIR, tally: ForwardTally, index: int, num_rays: int, _data: Any
+) -> FarFieldPattern:
+    """Build the angular distribution of one far-field detector."""
+    params = sensor.params
+    shape = (int(params["num_bins_theta"]), int(params["num_bins_phi"]))
+    d_theta = to_float(params["theta_max_deg"]) / shape[0]
+    d_phi = 360.0 / shape[1]
+    theta = (np.arange(shape[0]) + 0.5) * d_theta
+    solid_angle = np.sin(np.radians(theta)) * np.radians(d_theta) * np.radians(d_phi)
+    solid_angle = np.where(solid_angle > 0.0, solid_angle, 1.0)
+    flux = tally.flux[index].reshape(shape)
+    return FarFieldPattern(
+        intensity=flux / solid_angle[:, None],
+        theta=theta,
+        phi=(np.arange(shape[1]) + 0.5) * d_phi - 180.0,
+        total_flux=flux.sum(),
+        num_rays_hit=tally.hits[index],
+        flux=flux,
+        flux_sq=tally.square[index].reshape(shape),
+        num_rays_launched=num_rays,
+    )
+
+
+def _irradiance_map(
+    sensor: SensorIR, tally: ForwardTally, index: int, num_rays: int, data: Any
+) -> IrradianceMap:
+    """Build the image of one detector; ``data`` may carry an autograd graph."""
+    plane = _plane_coordinates(sensor)
+    shape = (plane.y.size, plane.x.size)
+    return IrradianceMap(
+        irradiance=tally.flux[index].reshape(shape) / plane.pixel_area,
+        x_coords=plane.x,
+        y_coords=plane.y,
+        total_flux=data.sum(),
+        num_rays_hit=tally.hits[index],
+        data=data,
+        flux_sq=tally.square[index].reshape(shape),
+        num_rays_launched=num_rays,
+    )
+
+
+_BUILDERS = {
+    "irradiance": _irradiance_map,
+    "spectral": _spectral_result,
+    "far_field": _far_field_pattern,
+}
+
+
 def _detector_diagnostic(
-    name: str, image: IrradianceMap, num_rays: int
+    name: str, image: DetectorResult, num_rays: int
 ) -> DetectorDiagnostic:
     """Judge whether a detector image is converged."""
-    num_pixels = image.irradiance.size
+    # As in core, the wavelength bins of a pixel do not count separately.
+    num_pixels = math.prod(image.flux_sq.shape[:2])
     mean_hits = image.num_rays_hit / num_pixels
     error = image.relative_error
     lit = error[np.isfinite(error)]
@@ -91,7 +166,8 @@ def build_result(
         tally: Totals from :func:`~optiland_drjit.forward.trace_forward`.
         variant: Dr.Jit target that ran, for the report.
         images: Flat flux tensor of each detector that carries an autograd
-            graph. Defaults to the images in ``tally``.
+            graph. Defaults to the images in ``tally``. Only irradiance detectors
+            use them.
 
     Returns:
         Detector maps, the energy ledger and diagnostics.
@@ -102,7 +178,7 @@ def build_result(
     diagnostics = []
     for i, sensor in enumerate(ir.sensors):
         name = sensor.name or f"detector_{i}"
-        image = _irradiance_map(sensor, tally, i, num_rays, images[i])
+        image = _BUILDERS[sensor.kind](sensor, tally, i, num_rays, images[i])
         detectors[name] = image
         diagnostics.append(_detector_diagnostic(name, image, num_rays))
 
