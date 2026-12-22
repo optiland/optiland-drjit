@@ -54,7 +54,7 @@ def test_entry_point_discovery_and_contract() -> None:
     b = get_backend("drjit", seed=7)
     assert isinstance(b, TracerBackend)
     assert isinstance(b, DrJitBackend)
-    assert b.supported_ir_versions == (3, 5)
+    assert b.supported_ir_versions == (3, 6)
     assert b.supported_ir_versions[0] <= IR_SCHEMA_VERSION <= b.supported_ir_versions[1]
 
 

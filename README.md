@@ -2,7 +2,7 @@
 
 A [Dr.Jit](https://drjit.readthedocs.io) backend for [Optiland](https://github.com/optiland/optiland) non-sequential ray tracing. It compiles a scene into one GPU (CUDA) or CPU (LLVM) kernel, and it computes gradients of detector images with respect to surface shape by replaying the traced paths.
 
-> **Status:** unreleased. It needs an Optiland version with the non-sequential backend registry (IR schema 3 to 5), which is newer than the 0.7.0 release.
+> **Status:** unreleased. It needs an Optiland version with the non-sequential backend registry (IR schema 3 to 6), which is newer than the 0.7.0 release.
 
 ## Use
 
@@ -24,7 +24,7 @@ With `backend="drjit"`, a scene that uses an unsupported feature raises `Unsuppo
 | Surfaces | plane, annulus, conic, sphere, frustum, bicubic B-spline sag | other freeforms, meshes |
 | Interactions | Fresnel, tabulated coatings and mirrors, absorption | bounded splitting |
 | Scattering | specular, Lambertian, Harvey-Shack and tabulated BSDFs, reflective and transmissive | |
-| Sources | collimated, point, extended; line spectra | ray files, IES |
+| Sources | collimated, point, extended, IES files; line spectra | ray files |
 | Detectors | irradiance and spectral with hard, bilinear or Gaussian splat; far field | ray database |
 | Paths | signatures and ranking (`paths=True`), detector path filters | path recording (`record_paths`) |
 
@@ -33,6 +33,8 @@ Results agree with the NumPy reference engine statistically, not bit for bit: ra
 Path signatures need an Optiland version with IR schema 5. `result.paths` holds the same object as with the reference engines, and path filters also work with gradients. `point_source_transmittance` runs entirely on this backend. `ghost_analysis` needs `backend="auto"`: its first pass, which finds and ranks the ghosts, runs here, and its second pass stores rays in a ray database, so it runs on the reference engine.
 
 A tabulated BSDF is read from the file that the scene names, at the time of the trace. The file must still be there, and it needs at least two angles of incidence.
+
+IES sources need an Optiland version with IR schema 6. `FarFieldPattern.to_ies` refuses the far-field results of this backend, because they do not say from which side the light arrived. To export an IES file, trace with a reference engine.
 
 ## Gradients
 

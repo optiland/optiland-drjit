@@ -92,7 +92,7 @@ class DrJitBackend(TracerBackend):
     and coating parameters are not (D-13).
     """
 
-    supported_ir_versions: tuple[int, int] = (3, 5)
+    supported_ir_versions: tuple[int, int] = (3, 6)
     priority: int = 10
     # Core versions without this flag never pass ``ir``.
     accepts_ir: bool = True

@@ -15,6 +15,7 @@ import numpy as np
 from optiland.nonsequential.rng import EventSlot
 
 from optiland_drjit.device import kernel_scalar, to_float
+from optiland_drjit.ies import AngularTable
 from optiland_drjit.transforms import RigidTransform
 
 if TYPE_CHECKING:
@@ -249,8 +250,43 @@ class ExtendedEmitter(Emitter):
         return origin, self._cone.direction(cosine, draw(EventSlot.SOURCE_U4))
 
 
+class IESEmitter(Emitter):
+    """A point, disk or rectangle with a tabulated angular distribution."""
+
+    def __init__(self, emitter: EmitterIR, mod: ModuleType) -> None:
+        """Upload the emitting area and the table."""
+        super().__init__(emitter, mod)
+        radius, width, height = (
+            None if value is None else kernel_scalar(value, mod)
+            for value in map(emitter.params.get, ("aperture_radius", "width", "height"))
+        )
+        self._radius, self._size = radius, (width, height)
+        self._table = AngularTable(emitter.params, mod)
+
+    def _sample_origin(self, draw: _SourceDraws) -> Any:
+        width, height = self._size
+        if self._radius is None and width is None:
+            return self._mod.Array3f(0.0, 0.0, 0.0)
+        u1, u2 = draw(EventSlot.SOURCE_U1), draw(EventSlot.SOURCE_U2)
+        if self._radius is not None:
+            return _on_disk(self._radius, u1, u2, self._mod)
+        return self._mod.Array3f((u1 - 0.5) * width, (u2 - 0.5) * height, 0.0)
+
+    def _sample_local(self, draw: _SourceDraws) -> tuple[Any, Any]:
+        theta, phi = self._table.sample(
+            draw(EventSlot.SOURCE_U3), draw(EventSlot.SOURCE_U4)
+        )
+        sin_theta, cos_theta = dr.sincos(theta)
+        sin_phi, cos_phi = dr.sincos(phi)
+        direction = self._mod.Array3f(
+            sin_theta * cos_phi, sin_theta * sin_phi, cos_theta
+        )
+        return self._sample_origin(draw), direction
+
+
 EMITTERS: dict[str, type[Emitter]] = {
     "collimated": CollimatedEmitter,
     "point": PointEmitter,
     "extended": ExtendedEmitter,
+    "ies": IESEmitter,
 }
