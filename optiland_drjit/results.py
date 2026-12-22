@@ -93,17 +93,22 @@ def _far_field_pattern(
     theta = (np.arange(shape[0]) + 0.5) * d_theta
     solid_angle = np.sin(np.radians(theta)) * np.radians(d_theta) * np.radians(d_phi)
     solid_angle = np.where(solid_angle > 0.0, solid_angle, 1.0)
-    flux = tally.flux[index].reshape(shape)
-    return FarFieldPattern(
+    # As in core, both directions of travel share the bins.
+    by_direction = tally.flux[index].reshape(2, *shape)
+    flux = by_direction.sum(axis=0)
+    pattern = FarFieldPattern(
         intensity=flux / solid_angle[:, None],
         theta=theta,
         phi=(np.arange(shape[1]) + 0.5) * d_phi - 180.0,
         total_flux=flux.sum(),
         num_rays_hit=tally.hits[index],
         flux=flux,
-        flux_sq=tally.square[index].reshape(shape),
+        flux_sq=tally.square[index].reshape(2, *shape).sum(axis=0),
         num_rays_launched=num_rays,
     )
+    # Not an argument: core versions before IR schema 6 do not have it.
+    pattern.backward_flux = float(by_direction[1].sum())
+    return pattern
 
 
 def _irradiance_map(

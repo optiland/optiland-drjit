@@ -335,6 +335,9 @@ class SpectralSensor(IrradianceSensor):
 class FarFieldSensor(Sensor):
     """A flat disk that bins ray directions by polar angle and azimuth.
 
+    The buffers hold two images: first the light that travels along local +z,
+    then the light that travels against it.
+
     The IR of core has no ``theta_max_deg`` and ``aperture_radius``. They must
     be added to ``params`` before the scene is uploaded.
     """
@@ -356,8 +359,8 @@ class FarFieldSensor(Sensor):
 
     @property
     def num_pixels(self) -> int:
-        """Total number of angular bins."""
-        return self._num_theta * self._num_phi
+        """Number of angular bins times two directions of travel."""
+        return 2 * self._num_theta * self._num_phi
 
     def intersect(self, o: Any, d: Any, t_min: Any) -> tuple[Any, Any, Any]:
         """Intersect the disk; see :meth:`Sensor.intersect`."""
@@ -384,6 +387,7 @@ class FarFieldSensor(Sensor):
             return dr.clip(mod.Int32(dr.floor(position)), 0, count - 1)
 
         row = to_bin(theta * self._bins_per_theta, self._num_theta)
+        row = dr.select(d.z < 0.0, row + self._num_theta, row)
         yield (
             mod.UInt32(row * self._num_phi + to_bin(column, self._num_phi)),
             real(1.0),

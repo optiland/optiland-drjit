@@ -34,7 +34,7 @@ Path signatures need an Optiland version with IR schema 5. `result.paths` holds 
 
 A tabulated BSDF is read from the file that the scene names, at the time of the trace. The file must still be there, and it needs at least two angles of incidence.
 
-IES sources need an Optiland version with IR schema 6. `FarFieldPattern.to_ies` refuses the far-field results of this backend, because they do not say from which side the light arrived. To export an IES file, trace with a reference engine.
+IES sources need an Optiland version with IR schema 6.
 
 ## Gradients
 

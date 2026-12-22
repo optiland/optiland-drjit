@@ -139,6 +139,24 @@ def test_far_field_detector_matches_numpy(
     )
 
 
+@pytest.mark.parametrize("turned", [False, True])
+def test_far_field_tells_the_direction_of_travel(variant: str, turned: bool) -> None:
+    """Sources on both sides of the detector share its bins, but not this sum."""
+    scene = NSQScene()
+    for z, rx, flux in ((-5.0, 0.0, 1.0), (5.0, np.pi, 3.0)):
+        config = CollimatedSourceConfig(
+            spectrum=Spectrum.monochromatic(0.55), total_flux=flux, aperture_radius=1.0
+        )
+        scene.add_source(f"S{z}", CoordinateSystem(z=z, rx=rx), config)
+    cs = CoordinateSystem(rx=np.pi if turned else 0.0)
+    detector = FarFieldDetector(cs, 90.0, 9, 4, name="D")
+    scene.detector_registry.add("D", detector)
+    for backend in (NumpyBackend(), DrJitBackend(variant)):
+        pattern = scene.trace(num_rays=2_000, seed=0, backend=backend).detectors["D"]
+        assert pattern.total_flux == pytest.approx(4.0, rel=1e-6)
+        assert pattern.backward_flux == pytest.approx(1.0 if turned else 3.0, rel=1e-6)
+
+
 def test_far_field_detector_does_not_coarsen_the_scene(variant: str) -> None:
     """Its default aperture of 1 km must not enter the float32 hit threshold."""
     detector = FarFieldDetector(CoordinateSystem(z=0.5), 90.0, 90, 36)

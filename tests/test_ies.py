@@ -19,9 +19,11 @@ from optiland.nonsequential import (
 )
 from optiland.nonsequential.backends.numpy_backend import NumpyBackend
 from optiland.nonsequential.backends.torch_backend import TorchBackend
+from optiland.nonsequential.ies_format import read_ies, write_ies
 from optiland.nonsequential.ir.lower import lower
 from optiland.nonsequential.sources.ies import IntensityTable
 from optiland.nonsequential.testing import compare_results
+from optiland.nonsequential.units import lumens_to_watts
 
 from optiland_drjit import DrJitBackend
 from optiland_drjit.device import load_module
@@ -201,6 +203,41 @@ def test_other_gradients_are_errors(tmp_path, name) -> None:
     node = dataclasses.replace(node, params={**node.params, name: leaf})
     (problem,) = find_unsupported_gradients(dataclasses.replace(ir, emitters=(node,)))
     assert name in problem.node_path
+
+
+def test_export_round_trip(tmp_path, variant) -> None:
+    """A traced file, exported and read again, describes the same light."""
+    v = np.radians(np.linspace(0.0, 90.0, 91))
+    h = np.radians(np.linspace(0.0, 360.0, 73))
+    candela = 500.0 * np.cos(v) * (1.0 + 0.6 * np.sin(v) * np.sin(h[:, None] + 0.4))
+    write_ies(tmp_path / "a.ies", np.degrees(v), np.degrees(h), candela.T, {})
+    scene = NSQScene()
+    config = IESSourceConfig(tmp_path / "a.ies", spectrum=WHITE)
+    scene.add_source("S", CoordinateSystem(rx=0.5, ry=-0.3), config)
+    axis = be.to_numpy(CoordinateSystem(rx=0.5, ry=-0.3).get_rotation_matrix())[:, 2]
+    x, y, z = 5.0 * axis
+    scene.add_detector(
+        "D",
+        CoordinateSystem(x=x, y=y, z=z, rx=0.5, ry=-0.3),
+        FarFieldDetectorConfig(num_theta=90, num_phi=72),
+    )
+    result = scene.trace(num_rays=1_000_000, seed=1, backend=DrJitBackend(variant))
+    pattern = result.detectors["D"]
+    assert pattern.backward_flux == 0.0
+    pattern.to_ies(tmp_path / "b.ies", spectrum_for_photometry=WHITE)
+    again = read_ies(tmp_path / "b.ies").candela
+    # Noise of one bin. The rows at both ends are extrapolated, not averaged.
+    watts_per_ray = scene.sources[0].total_flux / 1_000_000
+    lumens_per_ray = watts_per_ray / lumens_to_watts(1.0, WHITE)
+    solid_angle = np.sin(v[1:-1]) * np.radians(1.0) * np.radians(5.0)
+    expected = candela.T[1:-1]
+    z = (again[1:-1] - expected) / np.sqrt(
+        expected * lumens_per_ray / solid_angle[:, None]
+    )
+    assert np.abs(z).max() < 5.0
+    assert abs(z.mean()) < 0.05
+    # Each value averages the four bins around it.
+    assert np.sqrt(np.mean(z**2)) == pytest.approx(0.5, abs=0.1)
 
 
 def test_far_field_parity(tmp_path, variant) -> None:
