@@ -38,9 +38,7 @@ jobs:
       - name: Install dependencies
         run: |
           uv venv --python ${{ matrix.python-version }} .venv
-          # The backend registry has not been in an Optiland release yet.
-          uv pip install --python .venv --torch-backend cpu -e ".[dev]" \
-            "optiland @ git+https://github.com/optiland/optiland"
+          uv pip install --python .venv --torch-backend cpu -e ".[dev]"
 
       # Without LLVM almost every test skips, and the job would pass.
       - name: Check that Dr.Jit finds LLVM

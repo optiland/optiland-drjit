@@ -16,9 +16,7 @@ classifiers = [
     "Operating System :: OS Independent",
 ]
 dependencies = [
-    # The backend registry is newer than the 0.7.0 release; raise this floor to
-    # the first release that contains it.
-    "optiland>=0.7.0",
+    "optiland>=0.7.1",  # first release with the backend registry
     "drjit>=1.5,<1.6",
     "numpy",
 ]

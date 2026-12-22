@@ -2,7 +2,13 @@
 
 A [Dr.Jit](https://drjit.readthedocs.io) backend for [Optiland](https://github.com/optiland/optiland) non-sequential ray tracing. It compiles a scene into one GPU (CUDA) or CPU (LLVM) kernel, and it computes gradients of detector images with respect to surface shape by replaying the traced paths.
 
-> **Status:** unreleased. It needs an Optiland version that is newer than the 0.7.0 release. Until there is one, install Optiland from its `master` branch.
+## Install
+
+```console
+pip install optiland-drjit
+```
+
+It needs Python 3.11 or newer and Optiland 0.7.1 or newer. The GPU target needs an NVIDIA driver. The CPU target needs the LLVM shared library. If Dr.Jit does not find it, set `DRJIT_LIBLLVM_PATH`, for example to `C:\Program Files\LLVM\bin\LLVM-C.dll`. Gradients also need PyTorch: `pip install "optiland-drjit[gradients]"`.
 
 ## Use
 
@@ -66,10 +72,8 @@ From `scripts/benchmark_reference.py` on a laptop (RTX 3070 Laptop, Core i7-1270
 
 ```powershell
 uv venv --python 3.13 .venv
-uv pip install --python .venv -e ".[dev]" -e path\to\optiland
+uv pip install --python .venv -e ".[dev]"
 ```
-
-Gradients need PyTorch, which the `gradients` extra installs. The CPU target needs the LLVM shared library. If Dr.Jit does not find it, set `DRJIT_LIBLLVM_PATH`, for example to `C:\Program Files\LLVM\bin\LLVM-C.dll`.
 
 ```powershell
 .venv\Scripts\python.exe -m pytest -m "not gpu"
