@@ -43,6 +43,7 @@ from optiland_drjit.parameters import (
 )
 from optiland_drjit.results import build_result
 from optiland_drjit.scene import DeviceScene
+from optiland_drjit.signatures import has_path_filters, plan_paths
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -130,10 +131,12 @@ def _replay(
     )
     dr.enable_grad(arrays)
     attached = substitute(ir, trace.parameters, arrays)
+    # Filters select which hits count, so the replay has to track them as well.
+    plan = plan_paths(ir, trace.settings.paths) if has_path_filters(ir) else None
     threshold = kernel_scalar(trace.settings.roulette_threshold(ir.sampling), mod)
     for launch in plan_launches(tally.rays_per_emitter, _REPLAY_BLOCK[trace.variant]):
         # Backpropagation consumes the graph that links the scene to `arrays`.
-        scene = DeviceScene(attached, tally.scale, mod)
+        scene = DeviceScene(attached, tally.scale, mod, plan)
         rng = make_rng(trace.settings, scene)
         _, rays = trace_rays(scene, launch, trace.settings, threshold, rng, recorder)
         flux = attached.emitters[launch.emitter].params.get(TOTAL_FLUX, 0.0)

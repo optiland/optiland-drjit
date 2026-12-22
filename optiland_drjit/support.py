@@ -9,6 +9,7 @@ from optiland.nonsequential.backends.base import Unsupported
 from optiland_drjit.detectors import SPLATS
 from optiland_drjit.interactions import COMPONENT_KINDS
 from optiland_drjit.primitives import PRIMITIVES
+from optiland_drjit.signatures import unknown_filter_ops
 from optiland_drjit.sources import COLLIMATED_PROFILES, EMITTERS
 
 if TYPE_CHECKING:
@@ -80,10 +81,13 @@ def _sensors(ir: SceneIR) -> Iterator[Unsupported]:
         path = f"sensors[{i}]"
         yield from _check(path, "Sensor kind", sensor.kind, {"irradiance"})
         # IR v5 adds path filters; older versions have no such field.
-        if getattr(sensor, "path_filter", None) is not None:
-            yield Unsupported(
-                f"{path}.path_filter", "DrJitBackend does not track ray paths."
-            )
+        path_filter = getattr(sensor, "path_filter", None)
+        if path_filter is not None:
+            for op in unknown_filter_ops(path_filter):
+                yield Unsupported(
+                    f"{path}.path_filter",
+                    f"Path-filter operation {op} is not supported by DrJitBackend.",
+                )
         if sensor.kind == "irradiance":
             splat = sensor.params.get("splat", "bilinear")
             yield from _check(f"{path}.params.splat", "Splat mode", splat, SPLATS)

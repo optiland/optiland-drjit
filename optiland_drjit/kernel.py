@@ -26,6 +26,7 @@ if TYPE_CHECKING:
 
     from optiland_drjit.detectors import IrradianceSensor
     from optiland_drjit.scene import DeviceScene
+    from optiland_drjit.signatures import DetectorPlane, PathEvent
 
 _MIN_SURVIVAL = 0.05
 _SELF_HIT_ULPS = 25.0
@@ -40,6 +41,7 @@ class RayStatus(IntEnum):
     ESCAPED = 3
     DEPTH_LIMIT = 4
     ROULETTE = 5
+    FILTERED = 6  # Ended at a detector that did not record it.
 
 
 @dataclass
@@ -63,6 +65,7 @@ class RayState:
             field are float64: they add up many small steps.
         bulk_loss: Flux absorbed in media.
         loss: Contribution to the scalar loss, in the gradient replay.
+        path: Signature, in a trace that tracks paths.
     """
 
     o: Any
@@ -74,6 +77,7 @@ class RayState:
     coating_loss: Any = None
     bulk_loss: Any = None
     loss: Any = None
+    path: Any = None  # PathState; Dr.Jit resolves these annotations at run time
 
     @property
     def active(self) -> Any:
@@ -83,6 +87,14 @@ class RayState:
     def finish(self, mask: Any, status: RayStatus) -> None:
         """Set the final status of the active rays in ``mask``."""
         self.status = dr.select(mask & self.active, int(status), self.status)
+
+    def mark_event(self, event: PathEvent, mask: Any) -> None:
+        """Declare what this interaction adds to the signature, if there is one.
+
+        A later call replaces the event of an earlier one for the same ray.
+        """
+        if self.path is not None:
+            self.path.mark(event, mask)
 
     def lose_to_coating(self, loss: Any, mask: Any) -> None:
         """Book float64 flux absorbed in a coating, if this trace keeps a ledger."""
@@ -105,15 +117,18 @@ class Recorder(ABC):
         position: tuple[Any, Any],
         mask: Any,
     ) -> None:
-        """Handle rays in ``mask`` that hit detector ``index``.
+        """Handle rays in ``mask`` that detector ``index`` records.
 
         Args:
             state: Ray state on arrival; may be updated in place.
             index: Detector index.
             sensor: The detector.
             position: Hit position ``(px, py)`` in pixels.
-            mask: Rays that hit it.
+            mask: Rays that hit it and pass its path filter.
         """
+
+    def after_detectors(self, state: RayState) -> None:  # noqa: B027 -- optional
+        """Finish a bounce, after every call of :meth:`on_detector` for it."""
 
     def on_surface(self, index: Any, mask: Any) -> None:  # noqa: B027 -- optional
         """Handle rays in ``mask`` that reached surface ``index``."""
@@ -128,12 +143,14 @@ class TraceSettings:
         max_depth: Maximum surface and detector hits per ray.
         min_flux_fraction: Flux fraction below which roulette may start.
         seed: Seed of the PCG32 streams.
+        paths: Whether to rank paths, or how many events to keep per ray.
     """
 
     num_rays: int
     max_depth: int
     min_flux_fraction: float
     seed: int
+    paths: bool | int = False
 
     def roulette_threshold(self, sampling: SamplingPolicy) -> float:
         """Flux fraction below which rays play Russian roulette."""
@@ -198,8 +215,9 @@ def _nearest_detector(
     mod = scene.mod
     t, index = mod.Float(dr.inf), mod.Int32(-1)
     px, py = mod.Float(0.0), mod.Float(0.0)
-    for i, sensor in enumerate(scene.sensors):
-        t_i, px_i, py_i = sensor.intersect(o, d, t_min)
+    for plane in scene.planes:
+        i = plane.members[0]
+        t_i, px_i, py_i = scene.sensors[i].intersect(o, d, t_min)
         closer = t_i < t
         t = dr.select(closer, t_i, t)
         index = dr.select(closer, i, index)
@@ -266,21 +284,25 @@ def trace_rays(
             if state.bulk_loss is not None:
                 state.bulk_loss += mod.Float64(state.flux) - mod.Float64(arriving)
             state.flux = arriving
+        segment = (state.o, state.d, t_min)
         state.o = state.o + t * state.d
         state.bounce = dr.select(active, state.bounce + 1, state.bounce)
 
-        for i, sensor in enumerate(scene.sensors):
-            here = at_detector & (detector == i)
-            recorder.on_detector(state, i, sensor, position, here)
-            if sensor.absorb:
-                state.finish(here, RayStatus.DETECTED)
+        for plane in scene.planes:
+            here = at_detector & (detector == plane.members[0])
+            _read_plane(scene, plane, segment, state, position, here, recorder)
+        recorder.after_detectors(state)
 
         recorder.on_surface(index, at_surface)
         state.finish(scene.interaction.absorbed(index), RayStatus.ABSORBED)
         u = 0.0
         if scene.interaction.is_random:
             u = rng.uniform(branch_stream, state.bounce - 1)
+        if state.path is not None:
+            scene.paths.begin_interaction(state.path)
         scene.interaction.scatter(state, index, normal, wavelength, media, u)
+        if state.path is not None:
+            scene.paths.commit(state.path, index)
 
         state.finish(state.bounce >= max_depth, RayStatus.DEPTH_LIMIT)
         _play_roulette(state, roulette_threshold, rng, roulette_stream)
@@ -305,6 +327,7 @@ def trace_rays(
         coating_loss=zeros(ledger and scene.has_lossy_coatings, mod.Float64),
         bulk_loss=zeros(ledger and scene.absorbs, mod.Float64),
         loss=zeros(not ledger, mod.Float),
+        path=None if scene.paths is None else scene.paths.start(width),
     )
     (final,) = dr.while_loop(
         state=(initial,),
@@ -314,6 +337,44 @@ def trace_rays(
         label="bounce",
     )
     return ray_id, final
+
+
+def _read_plane(
+    scene: DeviceScene,
+    plane: DetectorPlane,
+    segment: tuple[Any, Any, Any],
+    state: RayState,
+    position: tuple[Any, Any],
+    here: Any,
+    recorder: Recorder,
+) -> None:
+    """Let every detector of a plane read the rays that arrive there.
+
+    Args:
+        scene: Scene on the device.
+        plane: Detectors that share the plane.
+        segment: Arguments ``(o, d, t_min)`` of the intersection just found.
+        state: Ray state on arrival; rays that end here are finished.
+        position: Hit position in pixels of the plane's first detector.
+        here: Rays that arrived.
+        recorder: Receives the hits.
+    """
+    read, unfiltered = scene.mod.Bool(False), False
+    for i in plane.members:
+        sensor = scene.sensors[i]
+        if i != plane.members[0]:
+            # Its pixels, and in a replay its derivatives, are its own.
+            _, px, py = sensor.intersect(*segment)
+            position = (px, py)
+        accepted = None if scene.paths is None else scene.paths.accepts(i, state.path)
+        mask = here if accepted is None else here & accepted
+        recorder.on_detector(state, i, sensor, position, mask)
+        read |= mask
+        unfiltered |= accepted is None
+    if plane.absorb:
+        state.finish(here if unfiltered else read, RayStatus.DETECTED)
+        if not unfiltered:
+            state.finish(here, RayStatus.FILTERED)
 
 
 def _play_roulette(state: RayState, threshold: Any, rng: KeyedRng, stream: Any) -> None:

@@ -25,9 +25,11 @@ With `backend="drjit"`, a scene that uses an unsupported feature raises `Unsuppo
 | Interactions | Fresnel, tabulated coatings and mirrors, absorption | BSDF scattering, bounded splitting |
 | Sources | collimated, point, extended; line spectra | ray files, IES |
 | Detectors | irradiance with hard, bilinear or Gaussian splat | far field, spectral, ray database |
-| Paths | | path recording, signatures, filters |
+| Paths | signatures and ranking (`paths=True`), detector path filters | path recording (`record_paths`) |
 
 Results agree with the NumPy reference engine statistically, not bit for bit: random numbers are identical, but geometry is computed in float32. The energy ledger and images are accumulated in float64.
+
+Path signatures need an Optiland version with IR schema 5. `result.paths` holds the same object as with the reference engines, and path filters also work with gradients. `point_source_transmittance` runs entirely on this backend. `ghost_analysis` needs `backend="auto"`: its first pass, which finds and ranks the ghosts, runs here, and its second pass stores rays in a ray database, so it runs on the reference engine.
 
 ## Gradients
 
@@ -74,4 +76,4 @@ Gradients need PyTorch, which the `gradients` extra installs. The CPU target nee
 
 ## How it works
 
-`backend.py` receives a scene and its `SceneIR`, or lowers the scene itself if Optiland did not pass one, and checks it (`support.py`, `parameters.py`). `scene.py` uploads it. `kernel.py` holds the only bounce loop. The forward trace (`forward.py`) and the gradient replay (`prb.py`) both run that loop and differ only in what they do at a detector. To add a surface, source or splat, implement the base class and add it to the registry in the same module.
+`backend.py` receives a scene and its `SceneIR`, or lowers the scene itself if Optiland did not pass one, and checks it (`support.py`, `parameters.py`). `scene.py` uploads it. `kernel.py` holds the only bounce loop. The forward trace (`forward.py`) and the gradient replay (`prb.py`) both run that loop and differ only in what they do at a detector. `signatures.py` tracks paths and evaluates filters, in traces that need it, and `path_log.py` adds up the flux of each path after every launch. To add a surface, source or splat, implement the base class and add it to the registry in the same module.

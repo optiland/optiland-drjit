@@ -70,6 +70,7 @@ class DrJitBackend(TracerBackend):
     priority: int = 10
     # Core versions without this flag never pass ``ir``.
     accepts_ir: bool = True
+    supports_paths: bool = True
 
     def __init__(
         self, variant: VariantRequest = "auto", seed: int | None = None
@@ -130,6 +131,7 @@ class DrJitBackend(TracerBackend):
         batch_size: int = DEFAULT_BATCH_SIZE,
         seed: int | None = None,
         record_paths: bool | int = False,
+        paths: bool | int = False,
         *,
         ir: SceneIR | None = None,
     ) -> SimulationResult:
@@ -145,6 +147,9 @@ class DrJitBackend(TracerBackend):
             seed: Seed of this trace. Defaults to the backend's seed, else a
                 random one.
             record_paths: Must be False; path recording is not available.
+            paths: Whether to rank the paths into each detector as
+                ``result.paths``, or how many events to keep per ray (4 to 16).
+                Path filters turn tracking on by themselves.
             ir: ``scene`` as lowered by the caller, with tables, for this trace.
                 Lowered here if None.
 
@@ -154,7 +159,8 @@ class DrJitBackend(TracerBackend):
             gradients.
 
         Raises:
-            NotImplementedError: If ``record_paths`` is requested.
+            NotImplementedError: If ``record_paths`` is requested, or ``paths``
+                with an Optiland version that has no path signatures.
             UnsupportedSceneError: If the scene cannot be traced.
         """
         if record_paths:
@@ -183,5 +189,6 @@ class DrJitBackend(TracerBackend):
             max_depth=int(max_depth),
             min_flux_fraction=float(min_flux_fraction),
             seed=int(seed),
+            paths=paths,
         )
         return trace_scene_ir(ir, settings, self.resolve_variant())

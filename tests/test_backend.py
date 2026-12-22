@@ -284,8 +284,8 @@ def test_unsupported_bsdf_and_prim_direct() -> None:
     assert any(u.node_path == "primitives[0].bsdf" for u in problems)
 
 
-def test_path_filter_is_rejected() -> None:
-    """A path filter (IR v5) must not be ignored: the image would be wrong."""
+def test_unknown_path_filter_is_rejected() -> None:
+    """A filter that cannot be evaluated must not be ignored."""
     ir = lower(_simple_scene(), strict=False, tables=True)
     object.__setattr__(ir.sensors[0], "path_filter", object())
     problems = DrJitBackend("llvm").unsupported(ir, requires_grad=False)

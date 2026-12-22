@@ -12,6 +12,7 @@ from optiland.nonsequential.tracer import SimulationResult
 
 from optiland_drjit.device import Variant, to_float
 from optiland_drjit.kernel import RayStatus
+from optiland_drjit.signatures import has_path_filters
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -111,9 +112,14 @@ def build_result(
         sum(f for f, s in zip(recorded, ir.sensors, strict=True) if not s.absorb)
     )
     ended = {status: float(tally.ended[status]) for status in RayStatus}
+    if has_path_filters(ir):
+        # Detectors on one plane may read a ray several times, and it may end
+        # there unread. What was read beyond the rays that ended was tapped.
+        tapped = max(0.0, detected - ended[RayStatus.DETECTED])
     lost = ended[RayStatus.DEPTH_LIMIT] + ended[RayStatus.ROULETTE]
     accounted = (
         (detected - tapped)
+        + ended[RayStatus.FILTERED]
         + ended[RayStatus.ABSORBED]
         + ended[RayStatus.ESCAPED]
         + lost
@@ -124,6 +130,15 @@ def build_result(
     def fraction(flux: float) -> float:
         return flux / tally.flux_in if tally.flux_in > 0.0 else 0.0
 
+    # Core versions without path signatures do not have these fields.
+    path_fields = (
+        {}
+        if tally.paths is None
+        else {
+            "paths": tally.paths.result,
+            "total_flux_filtered": ended[RayStatus.FILTERED],
+        }
+    )
     imbalance = fraction(abs(tally.flux_in - accounted))
     return SimulationResult(
         detectors=detectors,
@@ -155,4 +170,5 @@ def build_result(
             detectors=tuple(diagnostics),
             engine=f"drjit ({variant})",
         ),
+        **path_fields,
     )

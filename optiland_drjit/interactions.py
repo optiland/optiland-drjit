@@ -13,6 +13,7 @@ import drjit as dr
 
 from optiland_drjit.device import kernel_scalar
 from optiland_drjit.primitives import PRIMITIVES
+from optiland_drjit.signatures import PathEvent
 from optiland_drjit.tables import CoatingLookup, MirrorLookup
 from optiland_drjit.transforms import RigidTransform
 
@@ -180,6 +181,7 @@ class SurfaceInteraction:
         for i, surface in self._mirrors:
             hit = index == i
             state.d = dr.select(hit, reflected, state.d)
+            state.mark_event(PathEvent.MIRROR_R, hit)
             if surface.mirror.lossless:
                 continue
             kept = state.flux * surface.mirror(wavelength, cos_i)
@@ -266,6 +268,7 @@ class SurfaceInteraction:
 
         p = self._reflect_probability(r)
         reflect = total_reflection | (u < p)
+        state.mark_event(PathEvent.FRESNEL_R, hit & reflect)
         weight = dr.select(reflect, r / p, t / dr.maximum(1.0 - p, _MIN_PROBABILITY))
         if self._policy == "fresnel":
             # The value is exactly 1 here; do not let rounding leak flux.
