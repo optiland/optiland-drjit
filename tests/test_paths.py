@@ -33,17 +33,13 @@ from optiland.nonsequential.backends.numpy_backend import NumpyBackend
 from optiland.nonsequential.backends.torch_backend import TorchBackend
 from optiland.nonsequential.ir import lower
 from optiland.nonsequential.ir.scene_ir import SamplingPolicy
-
-paths = pytest.importorskip(
-    "optiland.nonsequential.paths", reason="core has no path signatures"
-)
-
-from optiland.nonsequential.analysis import (  # noqa: E402
+from optiland.nonsequential.analysis import (
     ghost_analysis,
     point_source_transmittance,
 )
-from optiland.nonsequential.ir.path_filter_ir import PathFilterIR  # noqa: E402
-from optiland.nonsequential.paths import (  # noqa: E402
+from optiland.nonsequential.ir.path_filter_ir import PathFilterIR
+from optiland.nonsequential.paths import (
+    evaluate_filter,
     exact_path,
     ghost_order,
     hit,
@@ -52,17 +48,17 @@ from optiland.nonsequential.paths import (  # noqa: E402
     reflected_at,
     scattered_at,
 )
-from optiland.nonsequential.signatures import (  # noqa: E402
+from optiland.nonsequential.signatures import (
     NO_EVENT,
     EventType,
     commit_events,
 )
-from optiland.samples.objectives import CookeTriplet  # noqa: E402
+from optiland.samples.objectives import CookeTriplet
 
-import optiland_drjit.path_log as path_log  # noqa: E402
-from optiland_drjit import DrJitBackend  # noqa: E402
-from optiland_drjit.device import load_module  # noqa: E402
-from optiland_drjit.signatures import (  # noqa: E402
+import optiland_drjit.path_log as path_log
+from optiland_drjit import DrJitBackend
+from optiland_drjit.device import load_module
+from optiland_drjit.signatures import (
     PathEvent,
     PathPlan,
     SignatureTracker,
@@ -278,7 +274,7 @@ def test_every_filter_operation_equals_core(variant) -> None:
     rows = np.arange(20_000)
     matched = []
     for i, node in enumerate(plan.filters):
-        expected = paths.evaluate_filter(node, core, rows, bit_of)
+        expected = evaluate_filter(node, core, rows, bit_of)
         actual = np.broadcast_to(tracker.accepts(i, path).numpy(), expected.shape)
         assert np.array_equal(actual, expected), node
         matched.append(int(expected.sum()))
