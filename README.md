@@ -51,18 +51,18 @@ Replay memory does not grow with the path length and hardly with the number of r
 
 ## Speed
 
-From `scripts/benchmark_reference.py` on a laptop (RTX 3070 Laptop, Core i7-12700H), depth 16, with the scene rebuilt and a new seed on every repetition. Other programs were running, and clocks on this machine change the figures by a factor of two or more, so read them as orders of magnitude.
+From `scripts/benchmark_reference.py` on a laptop (RTX 3070 Laptop, Core i7-12700H), depth 16, with the scene rebuilt and a new seed on every repetition. The machine was idle, and each row is one run. Short runs vary with the GPU clock: the engine time of the first row was between 0.006 s and 0.016 s in repeated runs. A hot or busy laptop took up to about twice as long. The figures need an Optiland that passes its lowered scene to the backend (`accepts_ir`), which is not released yet. With an older one, the total of the 1e6 gradient step on CUDA is about 0.13 s longer.
 
 | Target | Task | Rays | Engine | Total |
 |---|---|---|---|---|
-| CUDA | forward, lens | 1e6 | 0.016 s | 0.16 s |
-| CUDA | forward, lens | 1e7 | 0.095 s | 0.22 s |
-| CUDA | gradient step, 64 x 64 B-spline | 1e6 | 0.11 s | 0.70 s |
-| CUDA | gradient step, 64 x 64 B-spline | 1e7 | 0.43 s | 1.04 s |
-| LLVM | forward, lens | 1e6 | 0.087 s | 0.20 s |
-| LLVM | gradient step, 64 x 64 B-spline | 1e6 | 0.58 s | 1.03 s |
+| CUDA | forward, lens | 1e6 | 0.016 s | 0.045 s |
+| CUDA | forward, lens | 1e7 | 0.023 s | 0.030 s |
+| CUDA | gradient step, 64 x 64 B-spline | 1e6 | 0.027 s | 0.090 s |
+| CUDA | gradient step, 64 x 64 B-spline | 1e7 | 0.133 s | 0.208 s |
+| LLVM | forward, lens | 1e6 | 0.068 s | 0.084 s |
+| LLVM | gradient step, 64 x 64 B-spline | 1e6 | 0.455 s | 0.502 s |
 
-"Engine" is the time in this package. "Total" adds what Optiland needs to build, check and lower the scene, which does not depend on the number of rays. The first call compiles the kernels, which takes one to three seconds the first time. Later calls reuse them, also when the seed or any parameter value changes.
+"Engine" is the time in this package. "Total" adds what Optiland needs to build, check and lower the scene, which does not depend on the number of rays. The first call compiles the kernels, which takes up to three seconds the first time. Later calls reuse them, also when the seed or any parameter value changes.
 
 ## Install for development
 
