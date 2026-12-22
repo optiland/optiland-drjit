@@ -299,10 +299,13 @@ def trace_rays(
 
         recorder.on_surface(index, at_surface)
         state.finish(scene.interaction.absorbed(index), RayStatus.ABSORBED)
+        # Rays that escape at once are still at bounce 0. Their draws are not used,
+        # but step -1 would read outside the random number tables.
+        interaction = dr.maximum(state.bounce, 1) - 1
         u = 0.0
         if scene.interaction.is_random:
-            u = rng.uniform(branch_stream, state.bounce - 1)
-        draws = None if lobes is None else lobes.draw(state.bounce - 1)
+            u = rng.uniform(branch_stream, interaction)
+        draws = None if lobes is None else lobes.draw(interaction)
         if state.path is not None:
             scene.paths.begin_interaction(state.path)
         scene.interaction.scatter(

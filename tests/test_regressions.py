@@ -272,3 +272,27 @@ def test_auto_falls_back_without_any_drjit_target() -> None:
     with patch.object(dr, "has_backend", return_value=False):
         result = _lens_scene().trace(num_rays=100, seed=0, backend="auto")
     assert "NumpyBackend" in result.diagnostics.engine
+
+
+def test_escaping_rays_read_no_table_out_of_bounds(variant: str, capfd) -> None:
+    """A ray that hits nothing has no bounce to draw for.
+
+    The draw was made at step -1. CUDA then read outside the random number table,
+    which ended the process on some scenes. Only the debug mode reports it.
+    """
+    glass = LensConfig(
+        r1=40.0,
+        r2=-40.0,
+        thickness=5.0,
+        material=NSQMaterial(optiland_material=IdealMaterial(n=1.5)),
+        front_aperture_radius=2.0,
+    )
+    scene = NSQScene()
+    _source(scene, -10.0, 8.0)
+    scene.add_lens("L", CoordinateSystem(), glass)
+    _detector(scene, 20.0, 4.0)
+    with dr.scoped_set_flag(dr.JitFlag.Debug, True):
+        result = scene.trace(num_rays=2_000, seed=1, backend=DrJitBackend(variant))
+    assert result.num_rays_escaped > 0
+    captured = capfd.readouterr()
+    assert "out-of-bounds" not in captured.out + captured.err
