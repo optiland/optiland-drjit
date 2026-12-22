@@ -557,14 +557,10 @@ def test_d13_tabulated_media_and_coatings_rejected_on_trace() -> None:
         problems = DrJitBackend("llvm").unsupported(bad_ir, requires_grad=True)
         assert any(u.node_path == "media[0]" and "D-13" in u.reason for u in problems)
         # Also verify UnsupportedSceneError is raised when lowering keeps a tensor.
-        with (
-            patch(
-                "optiland_drjit.backend.lower",
-                return_value=bad_ir,
-            ),
-            pytest.raises(UnsupportedSceneError, match="D-13"),
-        ):
-            scene.trace(num_rays=100, max_depth=4, seed=0, backend="drjit")
+        with pytest.raises(UnsupportedSceneError, match="D-13"):
+            DrJitBackend("llvm").trace(
+                scene, num_rays=100, max_depth=4, seed=0, ir=bad_ir
+            )
 
 
 def _run_nsq_optimization_problem(variant: str) -> None:

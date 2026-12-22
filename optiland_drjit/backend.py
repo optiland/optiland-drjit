@@ -28,9 +28,8 @@ if TYPE_CHECKING:
     from optiland.nonsequential.tracer import SimulationResult
 
 
-def _lower_named(scene: NSQScene) -> SceneIR:
-    """Lower a scene, naming its sensors as ``SimulationResult`` reports them."""
-    ir = lower(scene, strict=False, tables=True)
+def _name_sensors(ir: SceneIR, scene: NSQScene) -> SceneIR:
+    """Name the sensors of a lowered scene as ``SimulationResult`` reports them."""
     sensors = tuple(
         dataclasses.replace(sensor, name=name or sensor.name)
         for sensor, name in zip(ir.sensors, get_detector_names(scene), strict=True)
@@ -69,6 +68,8 @@ class DrJitBackend(TracerBackend):
 
     supported_ir_versions: tuple[int, int] = (3, 5)
     priority: int = 10
+    # Core versions without this flag never pass ``ir``.
+    accepts_ir: bool = True
 
     def __init__(
         self, variant: VariantRequest = "auto", seed: int | None = None
@@ -129,6 +130,8 @@ class DrJitBackend(TracerBackend):
         batch_size: int = DEFAULT_BATCH_SIZE,
         seed: int | None = None,
         record_paths: bool | int = False,
+        *,
+        ir: SceneIR | None = None,
     ) -> SimulationResult:
         """Trace a scene.
 
@@ -142,6 +145,8 @@ class DrJitBackend(TracerBackend):
             seed: Seed of this trace. Defaults to the backend's seed, else a
                 random one.
             record_paths: Must be False; path recording is not available.
+            ir: ``scene`` as lowered by the caller, with tables, for this trace.
+                Lowered here if None.
 
         Returns:
             Detector images, the energy ledger and diagnostics. The images are
@@ -155,7 +160,9 @@ class DrJitBackend(TracerBackend):
         if record_paths:
             raise NotImplementedError("DrJitBackend cannot record ray paths.")
 
-        ir = _lower_named(scene)
+        if ir is None:
+            ir = lower(scene, strict=False, tables=True)
+        ir = _name_sensors(ir, scene)
         low, high = self.supported_ir_versions
         problems = []
         if not low <= ir.schema_version <= high:

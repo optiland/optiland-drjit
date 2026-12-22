@@ -74,4 +74,4 @@ Gradients need PyTorch, which the `gradients` extra installs. The CPU target nee
 
 ## How it works
 
-`backend.py` receives a scene, lowers it to Optiland's `SceneIR` and checks it (`support.py`, `parameters.py`). `scene.py` uploads it. `kernel.py` holds the only bounce loop. The forward trace (`forward.py`) and the gradient replay (`prb.py`) both run that loop and differ only in what they do at a detector. To add a surface, source or splat, implement the base class and add it to the registry in the same module.
+`backend.py` receives a scene and its `SceneIR`, or lowers the scene itself if Optiland did not pass one, and checks it (`support.py`, `parameters.py`). `scene.py` uploads it. `kernel.py` holds the only bounce loop. The forward trace (`forward.py`) and the gradient replay (`prb.py`) both run that loop and differ only in what they do at a detector. To add a surface, source or splat, implement the base class and add it to the registry in the same module.

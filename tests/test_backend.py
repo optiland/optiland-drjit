@@ -248,6 +248,30 @@ def test_named_strict_raises_and_auto_falls_back() -> None:
     assert "drjit" in res.diagnostics.engine
 
 
+@pytest.mark.parametrize("given", [True, False], ids=["ir_given", "ir_missing"])
+def test_trace_lowers_only_when_core_did_not(given: bool) -> None:
+    """New core versions hand over the IR; older ones call trace() without it."""
+    backend = DrJitBackend("llvm", seed=0)
+    scene = _simple_scene()
+    kwargs = {"ir": lower(scene, strict=False)} if given else {}
+    with patch("optiland_drjit.backend.lower", wraps=lower) as spy:
+        result = backend.trace(scene, num_rays=1_000, **kwargs)
+    assert spy.call_count == (0 if given else 1)
+    assert result.detectors["D"].total_flux == pytest.approx(1.0)
+
+
+@pytest.mark.skipif(
+    not hasattr(TracerBackend, "accepts_ir"), reason="core does not hand over the IR"
+)
+@pytest.mark.parametrize("backend", ["drjit", "auto"])
+def test_scene_is_lowered_once_per_trace(backend: str) -> None:
+    """The registry's support check and the trace share one lowering."""
+    with patch("optiland_drjit.backend.lower", wraps=lower) as spy:
+        result = _simple_scene().trace(num_rays=1_000, seed=0, backend=backend)
+    assert "drjit" in result.diagnostics.engine
+    assert spy.call_count == 0
+
+
 def test_unsupported_bsdf_and_prim_direct() -> None:
     """Direct BsdfIR check reports unsupported scatter model."""
     ir = lower(_simple_scene(), strict=False, tables=True)
