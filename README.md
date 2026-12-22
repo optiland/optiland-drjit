@@ -2,7 +2,7 @@
 
 A [Dr.Jit](https://drjit.readthedocs.io) backend for [Optiland](https://github.com/optiland/optiland) non-sequential ray tracing. It compiles a scene into one GPU (CUDA) or CPU (LLVM) kernel, and it computes gradients of detector images with respect to surface shape by replaying the traced paths.
 
-> **Status:** unreleased. It needs an Optiland version with the non-sequential backend registry (IR schema 3 to 6), which is newer than the 0.7.0 release.
+> **Status:** unreleased. It needs an Optiland version that is newer than the 0.7.0 release. Until there is one, install Optiland from its `master` branch.
 
 ## Use
 
@@ -30,11 +30,9 @@ With `backend="drjit"`, a scene that uses an unsupported feature raises `Unsuppo
 
 Results agree with the NumPy reference engine statistically, not bit for bit: random numbers are identical, but geometry is computed in float32. The energy ledger and images are accumulated in float64.
 
-Path signatures need an Optiland version with IR schema 5. `result.paths` holds the same object as with the reference engines, and path filters also work with gradients. `point_source_transmittance` runs entirely on this backend. `ghost_analysis` needs `backend="auto"`: its first pass, which finds and ranks the ghosts, runs here, and its second pass stores rays in a ray database, so it runs on the reference engine.
+`result.paths` holds the same object as with the reference engines, and path filters also work with gradients. `point_source_transmittance` runs entirely on this backend. `ghost_analysis` needs `backend="auto"`: its first pass, which finds and ranks the ghosts, runs here, and its second pass stores rays in a ray database, so it runs on the reference engine.
 
 A tabulated BSDF is read from the file that the scene names, at the time of the trace. The file must still be there, and it needs at least two angles of incidence.
-
-IES sources need an Optiland version with IR schema 6.
 
 ## Gradients
 
@@ -51,7 +49,7 @@ Replay memory does not grow with the path length and hardly with the number of r
 
 ## Speed
 
-From `scripts/benchmark_reference.py` on a laptop (RTX 3070 Laptop, Core i7-12700H), depth 16, with the scene rebuilt and a new seed on every repetition. The machine was idle, and each row is one run. Short runs vary with the GPU clock: the engine time of the first row was between 0.006 s and 0.016 s in repeated runs. A hot or busy laptop took up to about twice as long. The figures need an Optiland that passes its lowered scene to the backend (`accepts_ir`), which is not released yet. With an older one, the total of the 1e6 gradient step on CUDA is about 0.13 s longer.
+From `scripts/benchmark_reference.py` on a laptop (RTX 3070 Laptop, Core i7-12700H), depth 16, with the scene rebuilt and a new seed on every repetition. The machine was idle, and each row is one run. Short runs vary with the GPU clock: the engine time of the first row was between 0.006 s and 0.016 s in repeated runs. A hot or busy laptop took up to about twice as long.
 
 | Target | Task | Rays | Engine | Total |
 |---|---|---|---|---|

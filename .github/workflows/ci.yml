@@ -6,34 +6,45 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
-  lint-and-test:
+  lint:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
+      - uses: astral-sh/setup-uv@v7
+      - run: uvx ruff check .
+      - run: uvx ruff format --check .
 
-      - name: Install system LLVM for Dr.Jit CPU backend
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.13"]
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Install system LLVM for the Dr.Jit CPU target
         run: |
           sudo apt-get update
           sudo apt-get install -y llvm
 
-      - name: Set up uv
-        uses: astral-sh/setup-uv@v5
-        with:
-          python-version: "3.12"
+      - uses: astral-sh/setup-uv@v7
 
       - name: Install dependencies
         run: |
-          uv venv .venv
+          uv venv --python ${{ matrix.python-version }} .venv
           # The backend registry has not been in an Optiland release yet.
-          uv pip install --python .venv/bin/python --torch-backend cpu -e ".[dev]" \
+          uv pip install --python .venv --torch-backend cpu -e ".[dev]" \
             "optiland @ git+https://github.com/optiland/optiland"
 
-      - name: Ruff lint and format check
-        run: |
-          .venv/bin/python -m ruff check .
-          .venv/bin/python -m ruff format --check .
+      # Without LLVM almost every test skips, and the job would pass.
+      - name: Check that Dr.Jit finds LLVM
+        run: .venv/bin/python -c "import drjit as dr; assert dr.has_backend(dr.JitBackend.LLVM)"
 
       - name: Run CPU tests and LLVM conformance
-        run: |
-          .venv/bin/python -m pytest -m "not gpu"
+        run: .venv/bin/python -m pytest -m "not gpu" -rs

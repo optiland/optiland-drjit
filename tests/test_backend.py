@@ -255,9 +255,6 @@ def test_trace_lowers_only_when_core_did_not(given: bool) -> None:
     assert result.detectors["D"].total_flux == pytest.approx(1.0)
 
 
-@pytest.mark.skipif(
-    not hasattr(TracerBackend, "accepts_ir"), reason="core does not hand over the IR"
-)
 @pytest.mark.parametrize("backend", ["drjit", "auto"])
 def test_scene_is_lowered_once_per_trace(backend: str) -> None:
     """The registry's support check and the trace share one lowering."""
